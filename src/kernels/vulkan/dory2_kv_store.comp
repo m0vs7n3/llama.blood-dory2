@@ -1,0 +1,38 @@
+#version 450
+// NoPE FP16 head-major KV store (ZERO RoPE) matching lfm3_attn / lfm3_attn_q4 layout.
+// Bindings: 0=k [n, G*D], 1=v [n, G*D], 2=k_cache (fp16), 3=v_cache (fp16), 4=row_base [n] (pos*D)
+// Params: p[0]=n, p[1]=G, p[2]=D, p[3]=head_stride (cap*D)
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { uint w[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { uint x[]; } b4;
+
+void main() {
+    uint pair = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint n = pc.p[0];
+    uint G = pc.p[1];
+    uint D = pc.p[2];
+    uint head_stride = pc.p[3];
+    uint half_d = D >> 1;
+    if (row >= n || pair >= G * half_d) return;
+
+    uint g = pair / half_d;
+    uint j = pair % half_d;
+    uint base_in = row * G * D + g * D + 2u * j;
+    uint ko = pc.o[0] >> 2;
+    uint vo = pc.o[1] >> 2;
+    uint kco = pc.o[2] >> 2;
+    uint vco = pc.o[3] >> 2;
+    uint rbo = pc.o[4] >> 2;
+
+    vec2 kv = vec2(b0.x[ko + base_in], b0.x[ko + base_in + 1u]);
+    vec2 vv = vec2(b1.x[vo + base_in], b1.x[vo + base_in + 1u]);
+
+    uint dst_word = (b4.x[rbo + row] + g * head_stride) >> 1;
+    b2.w[kco + dst_word + j] = packHalf2x16(kv);
+    b3.w[vco + dst_word + j] = packHalf2x16(vv);
+}

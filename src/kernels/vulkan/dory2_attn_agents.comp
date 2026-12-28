@@ -1,0 +1,122 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Zero-barrier 8-subgroup `vec4`-per-lane NoPE GQA attention for shared-prefix multi-agent decode.
+// Each agent a in 0..A-1 reads shared prefix [0..P-1] ONCE from shared FP16 KV (sk/sv) and its
+// private tail [P..pos_a] from private FP16 tail KV (tk/tv).
+// Bindings:
+//   0=q [A, H*128], 1=sk (FP16, [G, prefix_cap, 128]), 2=sv (FP16),
+//   3=tk (FP16, [A, G, tail_cap, 128]), 4=tv (FP16),
+//   5=out [A, H*128], 6=positions [A] (absolute position pos_a >= P-1)
+// Params: p[0]=A, p[1]=H, p[2]=G, p[3]=prefix_len (P), p[4]=prefix_cap, p[5]=tail_cap, p[6]=scale_bits
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { uint w[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { uint w[]; } b4;
+layout(std430, set=0, binding=5) writeonly buffer B5 { float x[]; } b5;
+layout(std430, set=0, binding=6) readonly buffer B6 { uint x[]; } b6;
+
+shared float q_sh[128];
+shared float sm[8];
+shared float sz[8];
+shared float acc_sh[8 * 128];
+
+vec4 ld_f16_4_b1(uint word) { vec2 a = unpackHalf2x16(b1.w[word]); vec2 b = unpackHalf2x16(b1.w[word+1u]); return vec4(a.x,a.y,b.x,b.y); }
+vec4 ld_f16_4_b2(uint word) { vec2 a = unpackHalf2x16(b2.w[word]); vec2 b = unpackHalf2x16(b2.w[word+1u]); return vec4(a.x,a.y,b.x,b.y); }
+vec4 ld_f16_4_b3(uint word) { vec2 a = unpackHalf2x16(b3.w[word]); vec2 b = unpackHalf2x16(b3.w[word+1u]); return vec4(a.x,a.y,b.x,b.y); }
+vec4 ld_f16_4_b4(uint word) { vec2 a = unpackHalf2x16(b4.w[word]); vec2 b = unpackHalf2x16(b4.w[word+1u]); return vec4(a.x,a.y,b.x,b.y); }
+
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint A = pc.p[0];
+    uint H = pc.p[1];
+    uint G = pc.p[2];
+    uint P = pc.p[3];
+    uint pcap = pc.p[4];
+    uint tcap = pc.p[5];
+    float scale = uintBitsToFloat(pc.p[6]);
+    if (gid >= A * H) return;
+
+    uint a = gid / H;
+    uint h = gid % H;
+    uint g = h / (H / G);
+
+    uint qo = pc.o[0] >> 2;
+    uint sko = pc.o[1] >> 2;
+    uint svo = pc.o[2] >> 2;
+    uint tko = pc.o[3] >> 2;
+    uint tvo = pc.o[4] >> 2;
+    uint oo = pc.o[5] >> 2;
+    uint po = pc.o[6] >> 2;
+
+    if (tid < 128u) q_sh[tid] = b0.x[qo + gid * 128u + tid] * scale;
+    barrier();
+
+    uint pos = b6.x[po + a];
+    uint d0 = lane * 4u;
+    vec4 qv = vec4(q_sh[d0], q_sh[d0+1u], q_sh[d0+2u], q_sh[d0+3u]);
+
+    float m_sg = -3.4e38;
+    float z_sg = 0.0;
+    vec4 acc = vec4(0.0);
+
+    // 1. Shared prefix [0, min(P, pos+1))
+    uint p_end = min(P, pos + 1u);
+    uint sbase = g * pcap * 64u;
+    for (uint j = sg; j < p_end; j += nsg) {
+        uint w = sbase + j * 64u + lane * 2u;
+        vec4 kv = ld_f16_4_b1(sko + w);
+        float sc = subgroupAdd(dot(qv, kv));
+        float nm = max(m_sg, sc);
+        float alpha = (z_sg > 0.0) ? exp(m_sg - nm) : 0.0;
+        float wj = exp(sc - nm);
+        m_sg = nm; z_sg = z_sg * alpha + wj;
+        acc = acc * alpha + wj * ld_f16_4_b2(svo + w);
+    }
+
+    // 2. Private tail [P, pos]
+    if (pos >= P) {
+        uint tail_n = pos - P + 1u;
+        uint tbase = (a * G + g) * tcap * 64u;
+        for (uint tj = sg; tj < tail_n; tj += nsg) {
+            uint w = tbase + tj * 64u + lane * 2u;
+            vec4 kv = ld_f16_4_b3(tko + w);
+            float sc = subgroupAdd(dot(qv, kv));
+            float nm = max(m_sg, sc);
+            float alpha = (z_sg > 0.0) ? exp(m_sg - nm) : 0.0;
+            float wj = exp(sc - nm);
+            m_sg = nm; z_sg = z_sg * alpha + wj;
+            acc = acc * alpha + wj * ld_f16_4_b4(tvo + w);
+        }
+    }
+
+    if (lane == 0u) { sm[sg] = m_sg; sz[sg] = z_sg; }
+    uint abase = sg * 128u + d0;
+    acc_sh[abase + 0u] = acc.x;
+    acc_sh[abase + 1u] = acc.y;
+    acc_sh[abase + 2u] = acc.z;
+    acc_sh[abase + 3u] = acc.w;
+    barrier();
+
+    if (tid < 128u) {
+        float m_all = -3.4e38;
+        for (uint s = 0u; s < nsg; s++) if (sz[s] > 0.0) m_all = max(m_all, sm[s]);
+        float z_all = 0.0, av = 0.0;
+        for (uint s = 0u; s < nsg; s++) {
+            if (sz[s] > 0.0) {
+                float sc_s = exp(sm[s] - m_all);
+                z_all += sz[s] * sc_s;
+                av += acc_sh[s * 128u + tid] * sc_s;
+            }
+        }
+        b5.x[oo + gid * 128u + tid] = (z_all > 0.0) ? (av / z_all) : 0.0;
+    }
+}

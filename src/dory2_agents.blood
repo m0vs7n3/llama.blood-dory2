@@ -1,0 +1,402 @@
+/// Shared-prefix multi-agent batching for Dory 2.0 4B (`bcpp dory2-agents`).
+///
+/// Prefills the shared prefix `[0..P-1]` ONCE into FP16 shared KV (optionally cached in the
+/// `DORY0001` BLAKE3 SSD prefix cache), clones exact FP32 GDP + conv1d states into `A <= 8`
+/// contiguous agent slots, allocates private tail KV (`A * tail_cap`) per agent, and steps
+/// ALL `A` agents simultaneously through `mul_mm_dec_*_r8` so every 2.77 GB weight tensor is
+/// read ONCE per decode step across all `A` agents.
+namespace bcpp
+
+priv const D2A_MAX: u32 = 8
+
+pub fn dory2_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
+    let usage = "usage: bcpp dory2-agents MODEL --prefix FILE --suffixes FILE -n N [--loops 1..4] [--kv-mode last-loop|per-loop] [--ctx N] [--tail N] [--cache-dir DIR] [--ignore-eos] [--json]"
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let model_path = args[1].clone()
+    let prefix_file: str = ""
+    let suffixes_file: str = ""
+    let have_prefix = false
+    let have_suffixes = false
+    let n: u32 = 0
+    let have_n = false
+    let loops: u32 = 0
+    let kv_mode: str = ""
+    let ctx: u32 = 8192
+    let tail_cap: u32 = 512
+    let cache_dir: str = ""
+    let ignore_eos = false
+    let json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--ignore-eos" { ignore_eos = true }
+        else if f == "--json" { json = true }
+        else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--prefix" { prefix_file = v; have_prefix = true }
+            else if f == "--suffixes" { suffixes_file = v; have_suffixes = true }
+            else if f == "-n" { n = flag_u32(f, v)?; have_n = true }
+            else if f == "--loops" { loops = flag_u32(f, v)? }
+            else if f == "--kv-mode" { kv_mode = v }
+            else if f == "--ctx" { ctx = flag_u32(f, v)? }
+            else if f == "--tail" { tail_cap = flag_u32(f, v)? }
+            else if f == "--cache-dir" { cache_dir = v }
+            else { fail GpuError { message: "$usage (unknown flag $f)" } }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if !have_prefix || !have_suffixes || !have_n || n == 0u32 { fail GpuError { message: usage } }
+    let prefix_text = read_file(prefix_file)?
+    let stxt = read_file(suffixes_file)?
+    let sv = try { std.json.Value.parse(stxt)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "suffixes file is not valid JSON" }
+    }
+    if !sv.is_array() { fail GpuError { message: "suffixes file must be a JSON array of strings" } }
+    let suffixes: Vec<str> = []
+    for k in 0u64..sv.len() {
+        let item = try { sv.at(k)? } catch { NotFound { .. } => fail GpuError { message: "missing suffix $k" } }
+        let .Some(s) = item.as_str() else { fail GpuError { message: "suffix $k must be a string" } }
+        suffixes.push(s)
+    }
+    let A = suffixes.len().to_u32()
+    if A == 0u32 || A > D2A_MAX { fail GpuError { message: "dory2-agents supports 1..8 agents, got $A" } }
+
+    let g = Gpu.open()?
+    let m = Dory2Model.open(g, model_path)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.meta.config.n_vocab)?
+    let use_loops = if loops == 0u32 { m.meta.default_loops } else { loops }
+    let use_last = if kv_mode == "last-loop" || kv_mode == "last_loop" { true }
+        else if kv_mode == "per-loop" || kv_mode == "per_loop" { false }
+        else if kv_mode.is_empty() { m.meta.default_last_loop }
+        else { fail GpuError { message: "--kv-mode must be per-loop or last-loop" } }
+
+    let prefix_ids = tok.encode(prefix_text, tok.add_bos)
+    if prefix_ids.len() == 0 { fail GpuError { message: "empty prefix" } }
+    let P = prefix_ids.len().to_u32()
+    let suffix_ids: Vec<Vec<u32>> = []
+    let max_suf: u32 = 0
+    for s in suffixes {
+        let sid = tok.encode(s, false)
+        if sid.len() == 0 { fail GpuError { message: "empty suffix" } }
+        if sid.len().to_u32() > max_suf { max_suf = sid.len().to_u32() }
+        suffix_ids.push(sid)
+    }
+    if max_suf + n + 1u32 > tail_cap { tail_cap = max_suf + n + 1u32 }
+    if P + tail_cap > ctx { ctx = P + tail_cap }
+
+    let n_vocab = m.meta.config.n_vocab
+    let head_digest = std.hash.blake3(m.head.view_of())
+    let model_id = dory2_model_id(head_digest, m.file_len)
+    let shared_w = m.buf
+    let mt = m.meta
+    let c = mt.config
+
+    // Open base graph to prefill shared prefix ONCE (FP16 shared prefix KV).
+    let gr = Dory2Graph.open_shared(g, shared_w, mt, ctx, use_loops, use_last, DORY2_KV_FP16, false, 0u32)?
+    gr.set_eog(tok.eog)
+    let cache_status: str = "off"
+    let t0 = std.perf.now_ns()
+    if !cache_dir.is_empty() {
+        let key = dory2_prefix_key(model_id, use_loops, use_last, DORY2_KV_FP16, prefix_ids)
+        let loaded = dory2_cache_load(cache_dir, key)
+        if loaded.hit {
+            let imp_err = try { gr.import_state(loaded.payload.view_of())?; "" } catch { GpuError { message } => message }
+            if imp_err.is_empty() {
+                cache_status = "hit"
+            } else {
+                dory2_cache_invalidate(cache_dir, key)
+                gr.prefill(prefix_ids)?
+                let pl = gr.export_state()?
+                cache_status = dory2_cache_save(cache_dir, 4_294_967_296u64, 1_073_741_824u64, key, pl.view_of())
+            }
+        } else {
+            gr.prefill(prefix_ids)?
+            let pl = gr.export_state()?
+            let sv_r = dory2_cache_save(cache_dir, 4_294_967_296u64, 1_073_741_824u64, key, pl.view_of())
+            cache_status = if loaded.why == "miss" { sv_r } else { "${loaded.why}/$sv_r" }
+        }
+    } else {
+        gr.prefill(prefix_ids)?
+    }
+    let t1 = std.perf.now_ns()
+
+    // Allocate A contiguous private GDP/conv state slots + private tail FP16 KV (shared prefix stays ONCE!).
+    let conv_sz = gr.conv_st_bytes
+    let gdp_sz = gr.gdp_st_bytes
+    let ag_conv = g.buffer(A.to_u64() * conv_sz)?
+    let ag_gdp = g.buffer(A.to_u64() * gdp_sz)?
+    let d_u = c.head_dim.to_u64()
+    let g_u = c.kv_heads.to_u64()
+    let tail_layer_bytes = A.to_u64() * g_u * tail_cap.to_u64() * d_u * 2u64
+    let tail_k = g.buffer(gr.kv_layers.to_u64() * tail_layer_bytes)?
+    let tail_v = g.buffer(gr.kv_layers.to_u64() * tail_layer_bytes)?
+    let ag_logits = g.buffer(D2A_MAX.to_u64() * n_vocab.to_u64() * 4u64)?
+    let ag_argmax = g.buffer(32u64)?
+    let p_attn_ag = g.pipeline("dory2_attn_agents", [0u32, 0, 0, 0, 0])?
+
+    // Clone prefix FP32 GDP/conv state into all A agent slots.
+    for a in 0u32..A {
+        ag_conv.copy_from(a.to_u64() * conv_sz, gr.gdp_conv_st, 0, conv_sz)?
+        ag_gdp.copy_from(a.to_u64() * gdp_sz, gr.gdp_st, 0, gdp_sz)?
+    }
+
+    // Track per-agent current token, position, and generated outputs.
+    let ag_pos: Vec<u32> = Vec.filled(A.to_u64(), P)
+    let ag_cur: Vec<u32> = []
+    let ag_done: Vec<bool> = Vec.filled(A.to_u64(), false)
+    let ag_out: Vec<Vec<u32>> = []
+    for a in 0u64..A.to_u64() {
+        ag_cur.push(suffix_ids[a][0])
+        ag_out.push([])
+    }
+    // Helper: push 1 batched step of A agents through all layers using mul_mm_dec_*_r8!
+    let t_step_len: u32 = max_suf + n - 1u32
+    let kd = mt.ssm_n_group * mt.ssm_d_state
+    let vd = mt.ssm_d_inner
+    let mh = mt.ssm_n_householder
+    let cd = mh * vd + (mh + 1u32) * kd
+    let z_at = d2_at(gr.cond_buf, gr.zero_off)
+    let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
+    let n_virtual = mt.n_input + mt.n_recurrent * use_loops + mt.n_output
+    let batch_n: u32 = if A == 1u32 { 1u32 } else { 8u32 }
+
+    let total_gen_toks: u64 = 0
+    for step_i in 0u32..t_step_len {
+        let all_done = true
+        for a in 0u64..A.to_u64() { if !ag_done[a] { all_done = false } }
+        if all_done { break }
+        // Pack tokens/positions/tail_row_base for A agents (pad A..batch_n-1 with agent 0).
+        let tb: Vec<u8> = []
+        let pb: Vec<u8> = []
+        let rb: Vec<u8> = []
+        for a in 0u32..batch_n {
+            let src = if a < A { a.to_u64() } else { 0u64 }
+            tb.push_u32_le(ag_cur[src])
+            let p_abs = ag_pos[src]
+            pb.push_u32_le(p_abs)
+            let t_idx = p_abs - P
+            // Offset into private tail_k/tail_v per agent inside layer: a * G * tail_cap * D + t_idx * D
+            rb.push_u32_le(((if a < A { a } else { 0u32 }) * c.kv_heads * tail_cap * c.head_dim + t_idx * c.head_dim))
+        }
+        gr.tokens.write(0, tb)?
+        gr.positions.write(0, pb)?
+        gr.row_base.write(0, rb)?
+
+        let enc = gr.g.begin()?
+        gr.ops.enc_embed(enc, gr.w, mt.token_embd, d2_at(gr.tokens, 0), d2_at(gr.x, 0), batch_n)?
+        enc.barrier()?
+        // Run input layers, loop seams + recurrent layers, output layers
+        for stage in 0u32..(use_loops + 2u32) {
+            let l_start: u32 = if stage == 0u32 { 0u32 }
+                else if stage <= use_loops { mt.n_input + (stage - 1u32) * mt.n_recurrent }
+                else { mt.n_input + use_loops * mt.n_recurrent }
+            let l_cnt: u32 = if stage == 0u32 { mt.n_input }
+                else if stage <= use_loops { mt.n_recurrent }
+                else { mt.n_output }
+            let cur_buf = gr.x
+            if stage == 1u32 {
+                gr.enc_elem(enc, 3u32, d2_at(gr.x, 0), z_at, z_at, z_at, z_at, d2_at(gr.input_h, 0), batch_n, c.n_embd)?
+                gr.enc_elem(enc, 3u32, d2_at(gr.x, 0), z_at, z_at, z_at, z_at, d2_at(gr.state, 0), batch_n, c.n_embd)?
+                enc.barrier()?
+            }
+            if stage >= 1u32 && stage <= use_loops {
+                let k = stage - 1u32
+                let so = gr.seam_offs[k.to_u64()]
+                gr.ops.enc_add(enc, d2_at(gr.state, 0), d2_at(gr.input_h, 0), d2_at(gr.loop_in, 0), batch_n * c.n_embd)?
+                enc.barrier()?
+                if k > 0u32 {
+                    let flags = if mt.input_mixing { 3u32 } else { 1u32 }
+                    gr.enc_adaln(enc, gr.loop_in, mt.entry_norm, so.entry_gamma, so.entry_beta, gr.x, gr.input_h, so.input_mix, batch_n, flags)?
+                } else {
+                    gr.enc_elem(enc, 3u32, d2_at(gr.loop_in, 0), z_at, z_at, z_at, z_at, d2_at(gr.x, 0), batch_n, c.n_embd)?
+                }
+                enc.barrier()?
+            }
+            if stage > use_loops {
+                gr.enc_elem(enc, 3u32, d2_at(gr.state, 0), z_at, z_at, z_at, z_at, d2_at(gr.x, 0), batch_n, c.n_embd)?
+                enc.barrier()?
+            }
+            for off_l in 0u32..l_cnt {
+                let il = l_start + off_l
+                let p: u32 = if il < mt.n_input { il }
+                    else if il < mt.n_input + mt.n_recurrent * use_loops { mt.n_input + ((il - mt.n_input) % mt.n_recurrent) }
+                    else { mt.n_input + mt.n_recurrent + (il - mt.n_input - mt.n_recurrent * use_loops) }
+                let ly = gr.phys_layers[p.to_u64()]
+                let co = gr.cond_offs[il.to_u64()]
+                if ly.conditioned {
+                    gr.enc_adaln(enc, cur_buf, ly.attn_norm, co.gamma, co.beta, gr.xn, cur_buf, gr.zero_off, batch_n, 1u32)?
+                    enc.barrier()?
+                    if mt.adapter_rank > 0 {
+                        gr.mm_enc(enc, ly.adapter_down, gr.xn, gr.ad_h, batch_n)?
+                        enc.barrier()?
+                        gr.enc_elem(enc, 1u32, d2_at(gr.ad_h, 0), d2_at(gr.cond_buf, co.adapter_gate), z_at, z_at, z_at, d2_at(gr.ad_h, 0), batch_n, mt.adapter_rank)?
+                        enc.barrier()?
+                        gr.mm_enc(enc, ly.adapter_up, gr.ad_h, gr.tmp, batch_n)?
+                        enc.barrier()?
+                        gr.ops.enc_add(enc, d2_at(gr.xn, 0), d2_at(gr.tmp, 0), d2_at(gr.xn, 0), batch_n * c.n_embd)?
+                        enc.barrier()?
+                    }
+                } else {
+                    gr.enc_adaln(enc, cur_buf, ly.attn_norm, gr.zero_off, gr.zero_off, gr.xn, cur_buf, gr.zero_off, batch_n, 0u32)?
+                    enc.barrier()?
+                }
+                if ly.kind == DORY2_MLP {
+                    gr.mm_enc(enc, ly.ffn_up, gr.xn, gr.ffn_up, batch_n)?
+                    enc.barrier()?
+                    gr.enc_elem(enc, 0u32, d2_at(gr.ffn_up, 0), z_at, z_at, z_at, z_at, d2_at(gr.ffn_act, 0), batch_n, c.n_ff)?
+                    enc.barrier()?
+                    gr.mm_enc(enc, ly.ffn_down, gr.ffn_act, gr.o, batch_n)?
+                    enc.barrier()?
+                } else if ly.kind == DORY2_ATTN {
+                    gr.mm_enc(enc, ly.attn_q, gr.xn, gr.q, batch_n)?
+                    gr.mm_enc(enc, ly.attn_k, gr.xn, gr.k, batch_n)?
+                    gr.mm_enc(enc, ly.attn_v, gr.xn, gr.v, batch_n)?
+                    enc.barrier()?
+                    let slot = gr.kv_slot_map[il.to_u64()].to_u64()
+                    let shared_off = slot * ctx.to_u64() * g_u * d_u * 2u64
+                    let tail_off = slot * tail_layer_bytes
+                    // Write each agent's new K/V into its private tail slice (row_base holds agent offset + tail_idx*D).
+                    enc.pipe(gr.p_kv_store)?
+                    enc.buf(0, gr.k, 0)?
+                    enc.buf(1, gr.v, 0)?
+                    enc.buf(2, tail_k, tail_off)?
+                    enc.buf(3, tail_v, tail_off)?
+                    enc.buf(4, gr.row_base, 0)?
+                    enc.params(5, [A, c.kv_heads, c.head_dim, tail_cap * c.head_dim])?
+                    enc.dispatch([(c.kv_heads * (c.head_dim / 2u32) + 63u32) / 64u32, A, 1u32], [64u32, 1u32, 1u32])?
+                    enc.barrier()?
+                    // Shared-prefix + private-tail attention reading prefix ONCE!
+                    enc.pipe(p_attn_ag)?
+                    enc.buf(0, gr.q, 0)?
+                    enc.buf(1, gr.kv_k, shared_off)?
+                    enc.buf(2, gr.kv_v, shared_off)?
+                    enc.buf(3, tail_k, tail_off)?
+                    enc.buf(4, tail_v, tail_off)?
+                    enc.buf(5, gr.att, 0)?
+                    enc.buf(6, gr.positions, 0)?
+                    enc.params(7, [A, c.heads, c.kv_heads, P, ctx, tail_cap, scale.to_bits()])?
+                    enc.dispatch([A * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+                    enc.barrier()?
+                    gr.mm_enc(enc, ly.attn_output, gr.att, gr.o, batch_n)?
+                    enc.barrier()?
+                } else {
+                    gr.mm_enc(enc, ly.attn_q, gr.xn, gr.q, batch_n)?
+                    gr.mm_enc(enc, ly.attn_k, gr.xn, gr.k, batch_n)?
+                    gr.mm_enc(enc, ly.attn_v, gr.xn, gr.v, batch_n)?
+                    gr.mm_enc(enc, ly.attn_gate, gr.xn, gr.z, batch_n)?
+                    gr.mm_enc(enc, ly.ssm_alpha, gr.xn, gr.a_raw, batch_n)?
+                    gr.mm_enc(enc, ly.ssm_beta, gr.xn, gr.b_raw, batch_n)?
+                    enc.barrier()?
+                    let gs = gr.gdp_slot_map[il.to_u64()].to_u64()
+                    let c_off = gs * cd.to_u64() * 3u64 * 4u64
+                    let g_off = gs * mt.ssm_d_state.to_u64() * vd.to_u64() * 4u64
+                    let gl_pack: u32 = if A > 1u32 { gr.gdp_layers << 16u32 } else { 0u32 }
+                    enc.pipe(gr.p_conv)?
+                    enc.buf(0, gr.v, 0)?
+                    enc.buf(1, gr.k, 0)?
+                    enc.buf(2, gr.q, 0)?
+                    enc.buf(3, gr.w, ly.ssm_conv1d.off)?
+                    enc.buf(4, ag_conv, c_off)?
+                    enc.buf(5, gr.conv_out, 0)?
+                    enc.params(6, [1u32, (mh * vd) | gl_pack, mh * kd, kd])?
+                    enc.dispatch([(cd + 255u32) / 256u32, A, 1u32], [256u32, 1u32, 1u32])?
+                    enc.barrier()?
+                    let sv_d = vd / mt.ssm_dt_rank
+                    enc.pipe(gr.p_recur)?
+                    enc.buf(0, gr.conv_out, 0)?
+                    enc.buf(1, gr.a_raw, 0)?
+                    enc.buf(2, gr.b_raw, 0)?
+                    enc.buf(3, gr.z, 0)?
+                    enc.buf(4, gr.w, ly.ssm_a.off)?
+                    enc.buf(5, gr.w, ly.ssm_dt.off)?
+                    enc.buf(6, ag_gdp, g_off)?
+                    enc.buf(7, gr.att, 0)?
+                    enc.params(8, [1u32, mt.ssm_d_state, sv_d, mt.ssm_n_group, mt.ssm_dt_rank, mh | gl_pack])?
+                    enc.dispatch([mt.ssm_dt_rank, A, 1u32], [128u32, 1u32, 1u32])?
+                    enc.barrier()?
+                    enc.pipe(gr.p_gnorm)?
+                    enc.buf(0, gr.att, 0)?
+                    enc.buf(1, gr.w, ly.ssm_norm.off)?
+                    enc.buf(2, gr.tmp, 0)?
+                    enc.params(3, [A, mt.ssm_n_group, vd / mt.ssm_n_group, c.norm_eps.to_bits()])?
+                    enc.dispatch([A * mt.ssm_n_group, 1u32, 1u32], [256u32, 1u32, 1u32])?
+                    enc.barrier()?
+                    gr.mm_enc(enc, ly.ssm_out, gr.tmp, gr.o, batch_n)?
+                    enc.barrier()?
+                }
+                if ly.conditioned {
+                    gr.enc_elem(enc, 2u32, d2_at(cur_buf, 0), d2_at(gr.o, 0), d2_at(gr.cond_buf, co.gate), z_at, z_at, d2_at(cur_buf, 0), batch_n, c.n_embd)?
+                } else {
+                    gr.ops.enc_add(enc, d2_at(cur_buf, 0), d2_at(gr.o, 0), d2_at(cur_buf, 0), batch_n * c.n_embd)?
+                }
+                enc.barrier()?
+            }
+            if stage >= 1u32 && stage <= use_loops {
+                let k = stage - 1u32
+                let so = gr.seam_offs[k.to_u64()]
+                gr.mm_enc(enc, mt.state_update.weight, gr.loop_in, gr.su_out, batch_n)?
+                enc.barrier()?
+                gr.enc_elem(enc, 3u32, d2_at(gr.su_out, 0), d2_at(gr.w, mt.state_update.bias.off), z_at, z_at, z_at, d2_at(gr.su_out, 0), batch_n, c.n_embd)?
+                enc.barrier()?
+                gr.enc_elem(enc, 4u32, d2_at(gr.state, 0), d2_at(gr.x, 0), d2_at(gr.su_out, 0), d2_at(gr.cond_buf, gr.alpha_off), d2_at(gr.cond_buf, so.exit_gate), d2_at(gr.tmp, 0), batch_n, c.n_embd)?
+                enc.barrier()?
+                gr.enc_elem(enc, 3u32, d2_at(gr.tmp, 0), z_at, z_at, z_at, z_at, d2_at(gr.state, 0), batch_n, c.n_embd)?
+                enc.barrier()?
+            }
+        }
+        gr.enc_adaln(enc, gr.x, mt.output_norm, gr.zero_off, gr.zero_off, gr.xn, gr.x, gr.zero_off, batch_n, 0u32)?
+        enc.barrier()?
+        gr.mm_enc(enc, mt.output, gr.xn, ag_logits, batch_n)?
+        enc.barrier()?
+        gr.ops.enc_argmax(enc, d2_at(ag_logits, 0), d2_at(ag_argmax, 0), A, n_vocab)?
+        enc.barrier()?
+        enc.submit()?
+        let _ = enc.wait()?
+
+        let ab: Vec<u8> = Vec.filled(A.to_u64() * 4u64, 0u8)
+        ag_argmax.read(0, mut ab)?
+        for a in 0u64..A.to_u64() {
+            if ag_done[a] { continue }
+            let next_suf = (step_i + 1u32).to_u64()
+            ag_pos[a] += 1u32
+            if next_suf < suffix_ids[a].len() {
+                ag_cur[a] = suffix_ids[a][next_suf]
+            } else {
+                let tk = std.bytes.load_u32_le(ab, 4 * a)
+                if !ignore_eos && tok.is_eog(tk) {
+                    ag_done[a] = true
+                } else {
+                    ag_out[a].push(tk)
+                    total_gen_toks += 1
+                    ag_cur[a] = tk
+                    if ag_out[a].len() >= n.to_u64() { ag_done[a] = true }
+                }
+            }
+        }
+    }
+    let t2 = std.perf.now_ns()
+    let mode_s = if use_last { "last_loop" } else { "per_loop" }
+    let shared_kv_bytes = gr.kv_layers.to_u64() * ctx.to_u64() * g_u * d_u * 4u64
+    let tail_kv_bytes = gr.kv_layers.to_u64() * tail_layer_bytes * 2u64
+    if json {
+        let rows_j: str = "["
+        for a in 0u64..A.to_u64() {
+            if a > 0 { rows_j.push(", ") }
+            rows_j.push(json_ids(ag_out[a]))
+        }
+        rows_j.push("]")
+        out("{\"loops\": $use_loops, \"kv_mode\": \"$mode_s\", \"agents\": $A, \"prefix_tokens\": $P, \"shared_kv_bytes\": $shared_kv_bytes, \"tail_kv_bytes\": $tail_kv_bytes, \"cache\": \"$cache_status\", \"total_tokens\": $total_gen_toks, \"tokens\": $rows_j, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
+    } else {
+        for a in 0u64..A.to_u64() {
+            let dec = Utf8Decoder.new()
+            let line: str = "agent $a: "
+            for tk in ag_out[a] { line.push(dec.push(tok.token_bytes(tk))) }
+            line.push(dec.finish())
+            line.push("\n")
+            out(line)?
+        }
+    }
+    std.sys.Stdio.eprintln("dory2-agents k=$use_loops $mode_s agents=$A prefix=$P cache=$cache_status prefill ${ms(t1 - t0)} ms, decode $total_gen_toks agg tok in ${ms(t2 - t1)} ms (${per_sec(total_gen_toks, t2 - t1)} agg tok/s)")
+}

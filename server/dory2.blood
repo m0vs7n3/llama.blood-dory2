@@ -1,0 +1,394 @@
+/// The HTTP routes and engine for NVIDIA Nemotron-Labs Dory 2.0 4B (`dory2`).
+/// Uses one resident `bcpp.Dory2Graph` with configurable `--loops 1..4`, `--kv-mode last-loop|per-loop`,
+/// `--kv-quant fp16|q8_0|turbo3`, `--kv-box-prune`, and optional `--kv-cache-dir` (`DORY0001` BLAKE3
+/// SSD prefix caching). Serves OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`,
+/// `/v1/messages/count_tokens`, `/v1/models`, and `/health` with SSE streaming and `<think>` split.
+namespace llama_blood_server
+
+priv const D2_PREFILL_CHUNK: u64 = 128
+
+priv const D2_HEALTH: u32 = 0
+priv const D2_MODELS: u32 = 1
+priv const D2_CHAT: u32 = 2
+priv const D2_MESSAGES: u32 = 3
+priv const D2_COUNT: u32 = 4
+priv const D2_PREFLIGHT: u32 = 5
+priv const D2_PREFLIGHTS: u32 = 4
+
+pub struct Dory2Gen {
+    pub id: u64
+    pub phase: Phase
+    pub prompt: Vec<u32>
+    pub limit: u32
+    pub stops: Vec<str>
+    pub enable_thinking: bool
+    pub sampler: Option<bcpp.Sampler>
+    pub dec: bcpp.Utf8Decoder
+    pub reply: Reply
+    pub raw: str
+    pub sent: u64
+    priv started: bool
+    priv prefill_at: u64
+    priv last_fed: bool
+    priv pos: u32
+    priv count: u64
+    priv feed_tok: u32
+    priv need_step: bool
+    priv filter: Filter
+    priv stream: Lfm3Stream
+}
+
+pub struct Dory2Engine {
+    pub host: Host
+    pub gens: Vec<Dory2Gen>
+    pub steps: u64
+    pub boot: u64
+    pub loops: u32
+    pub last_loop: bool
+    pub kv_quant_name: str
+    pub kv_quant: u32
+    pub kv_box_prune: bool
+    pub kv_bytes: u64
+    pub cache_dir: str
+    pub cache_limit: u64
+    pub cache_reserve: u64
+    pub model_id: [u8; 32]
+    pub cache_hits: u64
+    pub cache_tokens: u64
+    priv gr: bcpp.Dory2Graph
+    priv initial: Vec<u8>
+}
+
+priv fn d2s_kv_quant(name: str) -> u32 fails { bcpp.GpuError } {
+    if name.is_empty() || name == "fp16" || name == "f16" { return bcpp.DORY2_KV_FP16 }
+    if name == "q8_0" || name == "q8" { return bcpp.DORY2_KV_Q8 }
+    if name == "turbo3" || name == "t3" { return bcpp.DORY2_KV_T3 }
+    fail bcpp.GpuError { message: "--kv-quant must be fp16, q8_0, or turbo3" }
+}
+
+pub fn Dory2Engine.open(path: str, ctx: u32, no_think: bool, loops: u32, kv_mode: str, kv_quant_s: str, kv_box_prune: bool, cache_dir: str, cache_limit: u64, cache_reserve: u64) -> Dory2Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.Dory2Model.open(g, path)?
+    let tok = bcpp.Tokenizer.from_head(m.head)?
+    tok.check_model(m.meta.config.n_vocab)?
+    let use_loops = if loops == 0u32 { m.meta.default_loops } else { loops }
+    let use_last = if kv_mode == "last-loop" || kv_mode == "last_loop" { true }
+        else if kv_mode == "per-loop" || kv_mode == "per_loop" { false }
+        else if kv_mode.is_empty() { m.meta.default_last_loop }
+        else { fail bcpp.GpuError { message: "--kv-mode must be per-loop or last-loop" } }
+    let kvq = d2s_kv_quant(kv_quant_s)?
+    let most = std.num.min(ctx, m.meta.context_length)
+    let file_len = m.file_len
+    let head_digest = std.hash.blake3(m.head.view_of())
+    let model_id = bcpp.dory2_model_id(head_digest, file_len)
+    let gr = bcpp.Dory2Graph.open_shared(g, m.buf, m.meta, most, use_loops, use_last, kvq, kv_box_prune, 0u32)?
+    gr.set_eog(tok.eog)
+    gr.set_persist(true)
+    let initial = gr.export_state()?
+    let widest: u64 = 1
+    for t in tok.vocab { widest = std.num.max(widest, t.len()) }
+    let qname = if kvq == bcpp.DORY2_KV_Q8 { "q8_0" } else if kvq == bcpp.DORY2_KV_T3 { "turbo3" } else { "fp16" }
+    Dory2Engine {
+        host: Host {
+            tok: move tok, style: bcpp.ChatStyle.ChatMl, model: model_name(path), no_think: no_think,
+            ctx: most, widest: widest, backend: Backend.Lfm3,
+        },
+        gens: [], steps: 1, boot: std.perf.now_ns(),
+        loops: use_loops, last_loop: use_last, kv_quant_name: qname, kv_quant: kvq,
+        kv_box_prune: kv_box_prune, kv_bytes: gr.kv_bytes,
+        cache_dir: cache_dir.clone(), cache_limit: cache_limit, cache_reserve: cache_reserve,
+        model_id: model_id, cache_hits: 0, cache_tokens: 0,
+        gr: move gr, initial: initial,
+    }
+}
+
+priv fn Dory2Engine.count(en: Dory2Engine, p: Phase) -> u64 {
+    let n: u64 = 0
+    for g in en.gens { if g.phase == p { n += 1 } }
+    n
+}
+
+priv fn Dory2Engine.find(en: Dory2Engine, id: u64) -> Option<u64> {
+    for i in 0u64..en.gens.len() { if en.gens[i].id == id { return Option.Some(i) } }
+    Option.None
+}
+
+priv fn Dory2Engine.other_running(en: Dory2Engine, id: u64) -> bool {
+    for g in en.gens { if g.id != id && g.phase == Phase.Running { return true } }
+    false
+}
+
+priv fn Dory2Engine.add(mut en: Dory2Engine, id: u64, api: Api, move a: Ask, created: i64) fails { Refused } {
+    if en.gens.len() >= LF_MAX_LIVE { fail Refused { status: 503, message: "the server already has $LF_MAX_LIVE requests" } }
+    let sampler: Option<bcpp.Sampler> = Option.None
+    if !a.sp.is_plain_greedy() {
+        let s = bcpp.Sampler.new(a.sp)
+        for t in a.prompt { s.accept(t) }
+        sampler = Option.Some(move s)
+    }
+    let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model.clone(), created, a.prompt.len())
+    reply.begin()
+    en.gens.push(Dory2Gen {
+        id: id, phase: Phase.Waiting,
+        limit: if a.max_tokens == 0 { std.u32.MAX } else { a.max_tokens },
+        prompt: a.prompt.clone(), stops: a.stops.clone(), enable_thinking: a.enable_thinking,
+        sampler: move sampler, dec: bcpp.Utf8Decoder.new(), reply: move reply, raw: "", sent: 0,
+        started: false, prefill_at: 0, last_fed: false, pos: 0, count: 0, feed_tok: 0, need_step: false,
+        filter: Filter.new(a.stops.clone(), ToolStyle.Off, []),
+        stream: Lfm3Stream.new(a.enable_thinking),
+    })
+}
+
+priv fn Dory2Engine.drop(mut en: Dory2Engine, id: u64) {
+    if en.find(id) is .Some(i) { let _ = try en.gens.remove(i) }
+}
+
+priv fn Dory2Engine.finish(mut en: Dory2Engine, i: u64, why: Finish) {
+    if en.gens[i].reply.stream {
+        let tail = en.gens[i].dec.finish()
+        if !tail.is_empty() {
+            let evs = en.gens[i].filter.push(tail)
+            for ev in evs {
+                match ev {
+                    .Text(s) => { let sevs = en.gens[i].stream.push(s); lf_emit(mut en.gens[i].reply, sevs) }
+                    .Call { .. } => {}
+                    .Think(_) => {}
+                }
+            }
+        }
+        let rest = en.gens[i].filter.finish()
+        for ev in rest {
+            match ev {
+                .Text(s) => { let sevs = en.gens[i].stream.push(s); lf_emit(mut en.gens[i].reply, sevs) }
+                .Call { .. } => {}
+                .Think(_) => {}
+            }
+        }
+        let fin = en.gens[i].stream.finish()
+        lf_emit(mut en.gens[i].reply, fin)
+        let final_why: Finish = if en.gens[i].filter.hit is .Some(s) { Finish.StopString(s.clone()) } else { why.clone() }
+        en.gens[i].reply.end(final_why)
+    } else {
+        let tail = en.gens[i].dec.finish()
+        en.gens[i].raw.push(tail)
+        let raw = en.gens[i].raw.clone()
+        let final_text: str = raw.clone()
+        let finish_why: Finish = why.clone()
+        if lfm3_stop_hit(raw, en.gens[i].stops.clone()) is .Some(hit) {
+            final_text = raw[0..hit.1].clone()
+            finish_why = Finish.StopString(hit.0)
+        }
+        let rep = bcpp.lfm3_parse_reply_from(final_text, en.gens[i].enable_thinking)
+        if en.gens[i].enable_thinking && !rep.thinking.is_empty() { en.gens[i].reply.event(Ev.Think(rep.thinking.clone())) }
+        if !rep.content.is_empty() { en.gens[i].reply.event(Ev.Text(rep.content.clone())) }
+        for k in 0u64..rep.tool_names.len() {
+            en.gens[i].reply.event(Ev.Call { name: rep.tool_names[k].clone(), args: rep.tool_args_json[k].clone() })
+        }
+        en.gens[i].reply.end(finish_why)
+    }
+    en.gens[i].phase = Phase.Done
+}
+
+priv fn d2s_draw(mut gen: Dory2Gen, mut row: Vec<f32>) -> u32 fails { bcpp.GpuError } {
+    let t: u32 = 0
+    if std.mem.take(mut gen.sampler) is .Some(s) {
+        t = s.sample(mut row)?
+        s.accept(t)
+        gen.sampler = Option.Some(move s)
+    }
+    t
+}
+
+priv fn Dory2Engine.step_one(mut en: Dory2Engine, id: u64) needs { bcpp.GpuSys, std.sys.Fs } {
+    if en.other_running(id) { return }
+    let .Some(i) = en.find(id) else { return }
+    if en.gens[i].phase == Phase.Done { return }
+    if en.gens[i].phase == Phase.Waiting { en.gens[i].phase = Phase.Running }
+    if !en.gens[i].started {
+        en.gens[i].started = true
+        let plen = en.gens[i].prompt.len()
+        let hit_done = false
+        if !en.cache_dir.is_empty() && plen > 1 {
+            let key_q = en.kv_quant | (if en.kv_box_prune { 256u32 } else { 0u32 })
+            let key = bcpp.dory2_prefix_key(en.model_id, en.loops, en.last_loop, key_q, en.gens[i].prompt[0..plen - 1])
+            let loaded = bcpp.dory2_cache_load(en.cache_dir, key)
+            if loaded.hit {
+                let err = try { en.gr.import_state(loaded.payload.view_of())?; "" } catch { bcpp.GpuError { message } => message }
+                if err.is_empty() {
+                    en.gens[i].prefill_at = plen - 1
+                    en.cache_hits += 1
+                    en.cache_tokens += plen - 1
+                    hit_done = true
+                } else {
+                    bcpp.dory2_cache_invalidate(en.cache_dir, key)
+                }
+            }
+        }
+        if !hit_done {
+            let err = try { en.gr.import_state(en.initial.view_of())?; "" } catch { bcpp.GpuError { message } => message }
+            if !err.is_empty() { en.finish(i, Finish.Error("state reset failed: $err")); return }
+        }
+    }
+    let prompt = en.gens[i].prompt.clone()
+    let np = prompt.len()
+    let last = np - 1
+    if en.gens[i].prefill_at < last {
+        let end = std.num.min(last, en.gens[i].prefill_at + D2_PREFILL_CHUNK)
+        let err = try { en.gr.prefill(prompt[en.gens[i].prefill_at..end])?; "" } catch { bcpp.GpuError { message } => message }
+        if !err.is_empty() { en.finish(i, Finish.Error(err)); return }
+        en.gens[i].prefill_at = end
+        en.steps += 1
+        if end == last && !en.cache_dir.is_empty() {
+            let key_q = en.kv_quant | (if en.kv_box_prune { 256u32 } else { 0u32 })
+            let key = bcpp.dory2_prefix_key(en.model_id, en.loops, en.last_loop, key_q, prompt[0..last])
+            let pl = try { en.gr.export_state()? } catch { bcpp.GpuError { .. } => [] }
+            if !pl.is_empty() {
+                let _ = bcpp.dory2_cache_save(en.cache_dir, en.cache_limit, en.cache_reserve, key, pl.view_of())
+            }
+        }
+        return
+    }
+    if !en.gens[i].last_fed {
+        let err = try { en.gr.step(prompt[last], last.to_u32())?; "" } catch { bcpp.GpuError { message } => message }
+        if !err.is_empty() { en.finish(i, Finish.Error(err)); return }
+        en.gens[i].last_fed = true
+        en.gens[i].pos = np.to_u32()
+        en.steps += 1
+        return
+    }
+    if en.gens[i].need_step {
+        let err = try { en.gr.step(en.gens[i].feed_tok, en.gens[i].pos)?; "" } catch { bcpp.GpuError { message } => message }
+        if !err.is_empty() { en.finish(i, Finish.Error(err)); return }
+        en.gens[i].pos += 1
+        en.steps += 1
+        en.gens[i].need_step = false
+    }
+    let room = en.host.ctx.to_u64() - np + 1
+    let limit = std.num.min(en.gens[i].limit.to_u64(), room)
+    if en.gens[i].count >= limit { en.finish(i, Finish.Length); return }
+    let next: u32 = if en.gens[i].sampler is .Some(_) {
+        let lv = try { en.gr.logits()? } catch { bcpp.GpuError { message } => { en.finish(i, Finish.Error(message)); return } }
+        try { d2s_draw(mut en.gens[i], mut lv)? } catch { bcpp.GpuError { message } => { en.finish(i, Finish.Error(message)); return } }
+    } else {
+        try { en.gr.last_token()? } catch { bcpp.GpuError { message } => { en.finish(i, Finish.Error(message)); return } }
+    }
+    if en.host.tok.is_eog(next) { en.finish(i, Finish.Stop); return }
+    let piece = en.gens[i].dec.push(en.host.tok.token_bytes(next))
+    en.gens[i].reply.made += 1
+    en.gens[i].count += 1
+    if en.gens[i].reply.stream {
+        let evs = en.gens[i].filter.push(piece)
+        for ev in evs {
+            match ev {
+                .Text(s) => { let sevs = en.gens[i].stream.push(s); lf_emit(mut en.gens[i].reply, sevs) }
+                .Call { .. } => {}
+                .Think(_) => {}
+            }
+        }
+        if en.gens[i].filter.hit is .Some(_) { en.finish(i, Finish.Stop); return }
+    } else {
+        en.gens[i].raw.push(piece)
+        if lfm3_stop_hit(en.gens[i].raw.clone(), en.gens[i].stops.clone()) is .Some(_) { en.finish(i, Finish.Stop); return }
+    }
+    if en.gens[i].count >= limit || en.gens[i].pos >= en.host.ctx { en.finish(i, Finish.Length); return }
+    en.gens[i].feed_tok = next
+    en.gens[i].need_step = true
+}
+
+priv fn Dory2Engine.pull(mut en: Dory2Engine, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { bcpp.GpuSys, std.sys.Fs } {
+    en.step_one(id)
+    let .Some(i) = en.find(id) else { return http.PullStep.Done }
+    let from = en.gens[i].sent
+    let all = en.gens[i].reply.out.len()
+    let to = std.num.min(all, from + LF_WRITE_MAX)
+    if to > from {
+        out.push_bytes(en.gens[i].reply.out.view_range(from, to))
+        en.gens[i].sent = to
+    }
+    if to < all { return http.PullStep.More }
+    if en.gens[i].phase == Phase.Done {
+        en.drop(id)
+        return http.PullStep.Done
+    }
+    http.PullStep.Wait
+}
+
+priv fn d2s_answer(mut en: Dory2Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome {
+    let origin = req.header("origin")
+    let route = meta.route_id
+    let mode_s = if en.last_loop { "last_loop" } else { "per_loop" }
+    let reply = match route {
+        D2_HEALTH => lfm3_json(200, "{\"status\":\"ok\",\"architecture\":\"dory2\",\"model\":${quote(en.host.model)},\"loops\":${en.loops},\"kv_mode\":\"$mode_s\",\"kv_quant\":\"${en.kv_quant_name}\",\"kv_bytes\":${en.kv_bytes},\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps},\"prefix_cache_hits\":${en.cache_hits},\"prefix_cache_tokens\":${en.cache_tokens}}")
+        D2_MODELS => lfm3_json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        r if r >= D2_PREFLIGHT && r < D2_PREFLIGHT + D2_PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
+        D2_CHAT | D2_MESSAGES | D2_COUNT => try {
+            let v = parse_body(req.body_bytes())?
+            let clock = std.perf.now_ns()
+            let a = if route == D2_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == D2_COUNT)? }
+            if route == D2_COUNT {
+                lfm3_json(200, "{\"input_tokens\":${a.prompt.len()}}")
+            } else {
+                let stream = a.stream
+                en.add(meta.request_id, lfm3_api_of(route), move a, created)?
+                return http.Outcome.Pull { head: lfm3_stream_head(stream, origin), flight: http.FlightId.new(meta.request_id) }
+            }
+        } catch {
+            r => lfm3_refusal(route, r)
+        }
+        _ => {
+            let status = if meta.match_status == 405 { 405u16 } else { 404u16 }
+            let api = if (std.text.from_utf8_slice(req.path()) ?? "") == "/v1/messages" { Api.Anthropic } else { Api.OpenAi }
+            lfm3_json(status, error_json(api, status, if status == 405 { "wrong method for this route" } else { "no such route" }))
+        }
+    }
+    http.Outcome.Reply(lfm3_cors(move reply, origin))
+}
+
+pub layer ServerDory2(state: std.sync.Shared<std.sync.Mutex<Dory2Engine>>, access: Access, wake: http.ServerHandle): http.Exchange needs { bcpp.GpuSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", D2_HEALTH)?
+        b.add(.Get, "/v1/models", D2_MODELS)?
+        b.add(.Post, "/v1/chat/completions", D2_CHAT)?
+        b.add(.Post, "/v1/messages", D2_MESSAGES)?
+        b.add(.Post, "/v1/messages/count_tokens", D2_COUNT)?
+        let id = D2_PREFLIGHT
+        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+            b.add(.Options, p, id)?
+            id += 1
+        }
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if lfm3_refused(access, meta.route_id, req) is .Some(r) { return http.ExchangeHeadVerdict.Reply(r) }
+        http.ExchangeHeadVerdict.Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if lfm3_refused(access, meta.route_id, req) is .Some(r) { return http.Outcome.Reply(r) }
+        let created = std.sys.Clock.wall().ns / 1_000_000_000
+        std.sync.Shared.with_mutex(state, { mut en => d2s_answer(mut en, meta, req, created) })
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let step = std.sync.Shared.with_mutex(state, { mut en => en.pull(flight.raw(), mut out) })
+        if step == http.PullStep.Wait { wake.wake() }
+        step
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(state, { mut en => en.drop(meta.request_id) })
+    }
+}
+
+pub fn serve_dory2(model: str, ctx: u32, no_think: bool, port: u16, origins: Vec<str>, loops: u32, kv_mode: str, kv_quant: str, kv_box_prune: bool, cache_dir: str, cache_limit: u64, cache_reserve: u64) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
+    let en = Dory2Engine.open(model, ctx, no_think, loops, kv_mode, kv_quant, kv_box_prune, cache_dir, cache_limit, cache_reserve)?
+    let mode_s = if en.last_loop { "last_loop" } else { "per_loop" }
+    let about = "${en.host.model}, context ${en.host.ctx}, dory2 k=${en.loops} $mode_s kv=${en.kv_quant_name} (${en.kv_bytes} B)"
+    let state = std.sync.Shared.new_mutex<Dory2Engine>(move en)
+    defer std.sync.Shared.release_mutex<Dory2Engine>(move state)
+    let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { stop.close() ?? () }
+    let (srv, h) = http.BoundServer.bind(http.ServerConfig { port: port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?
+    defer h.release()
+    let access = Access { port: h.port(), origins: origins.clone() }
+    std.sys.Stdio.eprintln("llama-blood-server: $about\nlistening on http://127.0.0.1:${access.port}")
+    provide { ServerDory2(state, access, h), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } {
+        http.BoundServer.run_on_signals(move srv, stop)?
+    }
+}

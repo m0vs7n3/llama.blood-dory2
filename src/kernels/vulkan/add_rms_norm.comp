@@ -1,0 +1,54 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) buffer B0 { uint w[]; } b0;
+layout(std430, set=0, binding=1) buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) buffer B3 { uint w[]; } b3;
+
+#include "inc/io_b0.inc"
+
+
+#include "inc/io_b1.inc"
+
+
+#include "inc/io_b2.inc"
+
+
+#include "inc/io_b3.inc"
+shared float sh[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.x;
+  uint nrows = pc.p[0], n_embd = pc.p[1];
+  float eps = uintBitsToFloat(pc.p[2]);
+  if (row >= nrows) return;
+  uint n4 = n_embd / 4u;
+  float sum = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    uint off = (row * n_embd + i * 4u) * 4u;
+    vec4 v = vec4(ldf_b0(pc.o[0] + off), ldf_b0(pc.o[0] + off+4u), ldf_b0(pc.o[0] + off+8u), ldf_b0(pc.o[0] + off+12u));
+    vec4 r = vec4(ldf_b1(pc.o[1] + off), ldf_b1(pc.o[1] + off+4u), ldf_b1(pc.o[1] + off+8u), ldf_b1(pc.o[1] + off+12u));
+    v = v + r;
+    stf_b0(pc.o[0] + off, v.x); stf_b0(pc.o[0] + off+4u, v.y); stf_b0(pc.o[0] + off+8u, v.z); stf_b0(pc.o[0] + off+12u, v.w);
+
+    sum += dot(v, v);
+  }
+  sh[tid] = sum;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1) {
+    if (tid < s) sh[tid] += sh[tid + s];
+    barrier();
+  }
+  float inv = 1.0 / sqrt(sh[0] / float(n_embd) + eps);
+  for (uint i = tid; i < n4; i += 256u) {
+    uint off = (row * n_embd + i * 4u) * 4u;
+    vec4 v = vec4(ldf_b0(pc.o[0] + off), ldf_b0(pc.o[0] + off+4u), ldf_b0(pc.o[0] + off+8u), ldf_b0(pc.o[0] + off+12u));
+    vec4 g = vec4(ldf_b2(pc.o[2] + i * 16u), ldf_b2(pc.o[2] + i * 16u+4u), ldf_b2(pc.o[2] + i * 16u+8u), ldf_b2(pc.o[2] + i * 16u+12u));
+    vec4 o = vec4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
+    stf_b3(pc.o[3] + off, o.x); stf_b3(pc.o[3] + off+4u, o.y); stf_b3(pc.o[3] + off+8u, o.z); stf_b3(pc.o[3] + off+12u, o.w);
+  }
+}

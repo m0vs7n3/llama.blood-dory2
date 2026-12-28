@@ -1,0 +1,242 @@
+#version 450
+// TurboQuant-inspired `turbo3` NoPE KV store:
+//   - Pinned exact FP16 sinks (pos < 4) + rolling recent window (pos % 64 -> slot 4 + pos%64).
+//   - FWHT-128 randomized rotation + 3-bit Lloyd-Max bit-plane packing + 1-bit QJL residual on K.
+//   - FWHT-128 randomized rotation + 3-bit Lloyd-Max bit-plane packing on V.
+//   - HKV-inspired position-invariant NoPE B=32 Min-Max Box-Bounds (k_min, k_max FP16) in box_k.
+// Bindings:
+//   0=k [n, G*128], 1=v [n, G*128], 2=k_t3 (17 u32/head/tok), 3=v_t3 (13 u32/head/tok),
+//   4=pin_k (68*128 half/head), 5=pin_v (68*128 half/head), 6=box_k (ceil(cap/32)*256 half/head),
+//   7=positions [n]
+// Params: p[0]=n, p[1]=G, p[2]=cap, p[3]=n_blocks (ceil(cap/32))
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { uint w[]; } b3;
+layout(std430, set=0, binding=4) writeonly buffer B4 { uint w[]; } b4;
+layout(std430, set=0, binding=5) writeonly buffer B5 { uint w[]; } b5;
+layout(std430, set=0, binding=6) buffer B6 { uint w[]; } b6;
+layout(std430, set=0, binding=7) readonly buffer B7 { uint x[]; } b7;
+
+const float FWHT_SCALE = 0.08838834764831845;
+const uint SEED_K = 0x9E3779B9u;
+const uint SEED_QJL = 0x85EBCA6Bu;
+const uint SEED_V = 0xC2B2AE35u;
+const uint PIN_CAP = 196u;
+const uint SINK_N = 4u;
+const uint WIN_N = 64u;
+const uint WIN_RING = 192u;
+
+#include "inc/dory2_sign_of.inc"
+
+float centroid3(uint idx) {
+    if (idx == 0u) return -2.1519927;
+    if (idx == 1u) return -1.3439093;
+    if (idx == 2u) return -0.7560052;
+    if (idx == 3u) return -0.2450942;
+    if (idx == 4u) return  0.2450942;
+    if (idx == 5u) return  0.7560052;
+    if (idx == 6u) return  1.3439093;
+    return 2.1519927;
+}
+
+uint quant3(float u) {
+    uint c = 0u;
+    if (u > -1.7479510) c = 1u;
+    if (u > -1.0499572) c = 2u;
+    if (u > -0.5005497) c = 3u;
+    if (u >  0.0)       c = 4u;
+    if (u >  0.5005497) c = 5u;
+    if (u >  1.0499572) c = 6u;
+    if (u >  1.7479510) c = 7u;
+    return c;
+}
+
+shared float tmp[128];
+shared float red[128];
+shared uint code_sh[128];
+
+void fwht128(uint tid) {
+    for (uint step = 1u; step < 128u; step <<= 1u) {
+        barrier();
+        uint block = tid / (step * 2u);
+        uint idx = tid % (step * 2u);
+        if (idx < step) {
+            uint i0 = block * step * 2u + idx;
+            uint i1 = i0 + step;
+            float a = tmp[i0];
+            float b = tmp[i1];
+            tmp[i0] = a + b;
+            tmp[i1] = a - b;
+        }
+    }
+    barrier();
+    tmp[tid] *= FWHT_SCALE;
+    barrier();
+}
+
+float reduce_sum128(float v, uint tid) {
+    red[tid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    return red[0];
+}
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.p[0];
+    uint G = pc.p[1];
+    uint cap = pc.p[2];
+    uint n_blocks = pc.p[3];
+    if (g >= G) return;
+
+    uint ko = pc.o[0] >> 2;
+    uint vo = pc.o[1] >> 2;
+    uint kt3o = pc.o[2] >> 2;
+    uint vt3o = pc.o[3] >> 2;
+    uint pko = pc.o[4] >> 2;
+    uint pvo = pc.o[5] >> 2;
+    uint bxo = pc.o[6] >> 2;
+    uint po = pc.o[7] >> 2;
+
+    float sk = sign_of(SEED_K, tid);
+    float sq = sign_of(SEED_QJL, tid);
+    float sv = sign_of(SEED_V, tid);
+
+    // Process all rows sequentially per head so box_k min/max updates are 100% race-free.
+    for (uint row = 0u; row < n; row++) {
+        uint pos = b7.x[po + row];
+        uint src = row * G * 128u + g * 128u + tid;
+        float kv = b0.x[ko + src];
+        float vv = b1.x[vo + src];
+
+        // 1. Update exact FP16 pinned sink / rolling recent window
+        tmp[tid] = kv;
+        barrier();
+        if (tid < 64u) {
+            uint pk = packHalf2x16(vec2(tmp[tid * 2u], tmp[tid * 2u + 1u]));
+            if (pos < SINK_N) {
+                uint sdst = (g * PIN_CAP + pos) * 64u + tid;
+                b4.w[pko + sdst] = pk;
+            }
+            uint wdst = (g * PIN_CAP + SINK_N + (pos % WIN_RING)) * 64u + tid;
+            b4.w[pko + wdst] = pk;
+        }
+        barrier();
+        tmp[tid] = vv;
+        barrier();
+        if (tid < 64u) {
+            uint pv = packHalf2x16(vec2(tmp[tid * 2u], tmp[tid * 2u + 1u]));
+            if (pos < SINK_N) {
+                uint sdst = (g * PIN_CAP + pos) * 64u + tid;
+                b5.w[pvo + sdst] = pv;
+            }
+            uint wdst = (g * PIN_CAP + SINK_N + (pos % WIN_RING)) * 64u + tid;
+            b5.w[pvo + wdst] = pv;
+        }
+        barrier();
+
+        // 2. Update HKV-inspired NoPE B=32 Min-Max Box Bounds (opt-in when n_blocks > 0u)
+        if (n_blocks > 0u) {
+            tmp[tid] = kv;
+            barrier();
+            if (tid < 64u) {
+                uint blk = pos >> 5;
+                uint bbase = (g * n_blocks + blk) * 128u;
+                float a = tmp[tid * 2u];
+                float b = tmp[tid * 2u + 1u];
+                if ((pos & 31u) == 0u) {
+                    uint pk = packHalf2x16(vec2(a, b));
+                    b6.w[bxo + bbase + tid] = pk;
+                    b6.w[bxo + bbase + 64u + tid] = pk;
+                } else {
+                    vec2 cur_min = unpackHalf2x16(b6.w[bxo + bbase + tid]);
+                    vec2 cur_max = unpackHalf2x16(b6.w[bxo + bbase + 64u + tid]);
+                    b6.w[bxo + bbase + tid] = packHalf2x16(min(cur_min, vec2(a, b)));
+                    b6.w[bxo + bbase + 64u + tid] = packHalf2x16(max(cur_max, vec2(a, b)));
+                }
+            }
+            barrier();
+        }
+
+        // 3. Compress Key: FWHT-128 -> 3-bit Lloyd-Max bit-planes + 1-bit QJL sign residual
+        tmp[tid] = kv * sk;
+        fwht128(tid);
+        float yk = tmp[tid];
+        float yk_ss = reduce_sum128(yk * yk, tid);
+        float sigma_k = sqrt(yk_ss / 128.0) + 1e-8;
+        uint kc = quant3(yk / sigma_k);
+        code_sh[tid] = kc;
+        float rk = yk - sigma_k * centroid3(kc);
+        float rk_norm = sqrt(reduce_sum128(rk * rk, tid));
+
+        tmp[tid] = rk * sq;
+        fwht128(tid);
+        uint qjl_bit = (tmp[tid] >= 0.0) ? 1u : 0u;
+        uint qjl_sh_in = qjl_bit;
+        barrier();
+        // Pack bit-planes using 4 threads (each packs 32 dims)
+        uint kdst = (g * cap + pos) * 17u;
+        if (tid < 4u) {
+            uint w0 = 0u, w1 = 0u, w2 = 0u;
+            uint base = tid * 32u;
+            for (uint bit = 0u; bit < 32u; bit++) {
+                uint cc = code_sh[base + bit];
+                w0 |= (cc & 1u) << bit;
+                w1 |= ((cc >> 1u) & 1u) << bit;
+                w2 |= ((cc >> 2u) & 1u) << bit;
+            }
+            b2.w[kt3o + kdst + tid] = w0;
+            b2.w[kt3o + kdst + 4u + tid] = w1;
+            b2.w[kt3o + kdst + 8u + tid] = w2;
+        }
+        tmp[tid] = float(qjl_sh_in);
+        barrier();
+        if (tid < 4u) {
+            uint wq = 0u;
+            uint base = tid * 32u;
+            for (uint bit = 0u; bit < 32u; bit++) {
+                if (tmp[base + bit] > 0.5) wq |= (1u << bit);
+            }
+            b2.w[kt3o + kdst + 12u + tid] = wq;
+        }
+        if (tid == 0u) {
+            b2.w[kt3o + kdst + 16u] = packHalf2x16(vec2(sigma_k, rk_norm));
+        }
+        barrier();
+
+        // 4. Compress Value: FWHT-128 -> 3-bit Lloyd-Max bit-planes
+        tmp[tid] = vv * sv;
+        fwht128(tid);
+        float yv = tmp[tid];
+        float yv_ss = reduce_sum128(yv * yv, tid);
+        float sigma_v = sqrt(yv_ss / 128.0) + 1e-8;
+        uint vc = quant3(yv / sigma_v);
+        code_sh[tid] = vc;
+        barrier();
+        uint vdst = (g * cap + pos) * 13u;
+        if (tid < 4u) {
+            uint w0 = 0u, w1 = 0u, w2 = 0u;
+            uint base = tid * 32u;
+            for (uint bit = 0u; bit < 32u; bit++) {
+                uint cc = code_sh[base + bit];
+                w0 |= (cc & 1u) << bit;
+                w1 |= ((cc >> 1u) & 1u) << bit;
+                w2 |= ((cc >> 2u) & 1u) << bit;
+            }
+            b3.w[vt3o + vdst + tid] = w0;
+            b3.w[vt3o + vdst + 4u + tid] = w1;
+            b3.w[vt3o + vdst + 8u + tid] = w2;
+        }
+        if (tid == 0u) {
+            b3.w[vt3o + vdst + 12u] = floatBitsToUint(sigma_v);
+        }
+        barrier();
+    }
+}

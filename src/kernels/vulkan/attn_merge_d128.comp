@@ -1,0 +1,5 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#define MSX 32
+#include "inc/attn_merge.inc"

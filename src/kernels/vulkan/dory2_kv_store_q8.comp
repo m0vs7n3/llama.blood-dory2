@@ -1,0 +1,73 @@
+#version 450
+// Q8_0 NoPE head-major KV cache store (132 B/head/tok per K or V: 1 f32 scale + 32 u32 packed int8).
+// Bindings: 0=k [n, G*D], 1=v [n, G*D], 2=kc (u32), 3=vc (u32), 4=positions [n]
+// Params: p[0]=n, p[1]=G, p[2]=D (128), p[3]=cap
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { uint w[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { uint x[]; } b4;
+
+shared float sk_sh[128];
+shared float sv_sh[128];
+shared float rk[128];
+shared float rv[128];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.p[0];
+    uint G = pc.p[1];
+    uint D = pc.p[2];
+    uint cap = pc.p[3];
+    if (g >= G || row >= n || D != 128u) return;
+
+    uint ko = pc.o[0] >> 2;
+    uint vo = pc.o[1] >> 2;
+    uint kco = pc.o[2] >> 2;
+    uint vco = pc.o[3] >> 2;
+    uint po = pc.o[4] >> 2;
+
+    uint pos = b4.x[po + row];
+    uint src = row * G * 128u + g * 128u + tid;
+    float kv = b0.x[ko + src];
+    float vv = b1.x[vo + src];
+    sk_sh[tid] = kv;
+    sv_sh[tid] = vv;
+    rk[tid] = abs(kv);
+    rv[tid] = abs(vv);
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            rk[tid] = max(rk[tid], rk[tid + s]);
+            rv[tid] = max(rv[tid], rv[tid + s]);
+        }
+        barrier();
+    }
+    float kscale = rk[0] > 0.0 ? (rk[0] / 127.0) : 0.0;
+    float vscale = rv[0] > 0.0 ? (rv[0] / 127.0) : 0.0;
+    float kinv = kscale > 0.0 ? (1.0 / kscale) : 0.0;
+    float vinv = vscale > 0.0 ? (1.0 / vscale) : 0.0;
+
+    uint dst = (g * cap + pos) * 33u;
+    if (tid == 0u) {
+        b2.w[kco + dst] = floatBitsToUint(kscale);
+        b3.w[vco + dst] = floatBitsToUint(vscale);
+    }
+    if (tid < 32u) {
+        uint kp = 0u, vp = 0u;
+        for (uint c = 0u; c < 4u; c++) {
+            float kv_q = clamp(round(sk_sh[tid * 4u + c] * kinv), -127.0, 127.0);
+            float vv_q = clamp(round(sv_sh[tid * 4u + c] * vinv), -127.0, 127.0);
+            uint kb = uint(int(kv_q)) & 0xFFu;
+            uint vb = uint(int(vv_q)) & 0xFFu;
+            kp |= kb << (c * 8u);
+            vp |= vb << (c * 8u);
+        }
+        b2.w[kco + dst + 1u + tid] = kp;
+        b3.w[vco + dst + 1u + tid] = vp;
+    }
+}

@@ -1,0 +1,43 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) buffer B0 { uint w[]; } b0;
+layout(std430, set=0, binding=1) buffer B1 { uint w[]; } b1;
+
+#include "inc/io_b0.inc"
+
+
+#include "inc/io_b1.inc"
+shared float sv[1024];
+shared uint su[1024];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.x;
+  uint n = pc.p[0], nrows = pc.p[1];
+  if (row >= nrows) return;
+  uint n4 = n / 4u;
+  float best = uintBitsToFloat(0xFF7FFFFFu);
+  uint bi = 0xFFFFFFFFu;
+  for (uint i = tid; i < n4; i += 1024u) {
+    uint off = pc.o[0] + (row * n + i * 4u) * 4u;
+    vec4 v = vec4(ldf_b0(off), ldf_b0(off+4u), ldf_b0(off+8u), ldf_b0(off+12u));
+    for (uint k = 0u; k < 4u; k++) {
+      uint idx = 4u * i + k;
+      float vv = k == 0u ? v.x : (k == 1u ? v.y : (k == 2u ? v.z : v.w));
+      if (vv > best || (vv == best && idx < bi)) { best = vv; bi = idx; }
+    }
+  }
+  sv[tid] = best; su[tid] = bi;
+  barrier();
+  for (uint s = 512u; s > 0u; s >>= 1) {
+    if (tid < s) {
+      float ov = sv[tid + s]; uint oi = su[tid + s];
+      if (ov > sv[tid] || (ov == sv[tid] && oi < su[tid])) { sv[tid] = ov; su[tid] = oi; }
+    }
+    barrier();
+  }
+  if (tid == 0u) st32_b1(pc.o[1] + row * 4u, su[0]);
+}

@@ -1,0 +1,76 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Vectorized vec4 Q6_K r8 batched matmul: decodes each weight block ONCE and reuses across 8 rows.
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { uint w[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { vec4 x4[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { float y[]; } b2;
+
+vec4 codes4(uint c) {
+  return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float((c >> 24) & 255u));
+}
+int s8i(uint b) {
+  int v = int(b & 255u);
+  return (v ^ 128) - 128;
+}
+#include "inc/ld32e_b0.inc"
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint warp = gl_SubgroupID;
+  uint warps = gl_NumSubgroups;
+  uint n_in = pc.p[0], n_out = pc.p[1], row_bytes = pc.p[3];
+  uint o0 = (gl_WorkGroupID.x * warps + warp) * 2u;
+  uint wbase = pc.o[0];
+  uint xbase = pc.o[1] >> 4;
+  uint xstep = n_in >> 2;
+  uint obase = pc.o[2] >> 2;
+
+  uint hh = lane >> 4;
+  uint qw = lane & 15u;
+  uint qh_word = 32u + 8u * hh + (qw & 7u);
+  uint hsh_lo = (qw >= 8u) ? 2u : 0u;
+  uint hsh_hi = hsh_lo + 4u;
+  uint sidx = 8u * hh + (qw >> 2);
+  uint xlo4 = 32u * hh + qw;
+  uint xhi4 = xlo4 + 16u;
+
+  float acc[16];
+  for (int i = 0; i < 16; i++) acc[i] = 0.0;
+  for (uint kb = 0u; kb * 256u < n_in; kb++) {
+    vec4 wlo[2], whi[2];
+    float dlo[2], dhi[2];
+    for (uint f = 0u; f < 2u; f++) {
+      uint b = wbase + (o0 + f) * row_bytes + kb * 210u;
+      uint ql = ld32e(b + 4u * lane);
+      uint qh = ld32e(b + 4u * qh_word);
+      uint dw = b0.w[(b + 208u) >> 2] >> ((b & 2u) * 8u);
+      float d = unpackHalf2x16(dw).x;
+      uint so = b + 192u;
+      uint slo = (b0.w[(so + sidx) >> 2] >> (((so + sidx) & 3u) * 8u)) & 0xFFu;
+      uint shi = (b0.w[(so + sidx + 4u) >> 2] >> (((so + sidx + 4u) & 3u) * 8u)) & 0xFFu;
+      dlo[f] = d * float(s8i(slo));
+      dhi[f] = d * float(s8i(shi));
+      uint clo = (ql & 0x0F0F0F0Fu) | (((qh >> hsh_lo) & 0x03030303u) << 4u);
+      uint chi = ((ql >> 4u) & 0x0F0F0F0Fu) | (((qh >> hsh_hi) & 0x03030303u) << 4u);
+      wlo[f] = (codes4(clo) - vec4(32.0)) * dlo[f];
+      whi[f] = (codes4(chi) - vec4(32.0)) * dhi[f];
+    }
+    uint xb = xbase + kb * 64u;
+    for (uint a = 0u; a < 8u; a++) {
+      uint xoff = xb + a * xstep;
+      vec4 x0 = b1.x4[xoff + xlo4];
+      vec4 x1 = b1.x4[xoff + xhi4];
+      acc[a]      += dot(wlo[0], x0) + dot(whi[0], x1);
+      acc[8u + a] += dot(wlo[1], x0) + dot(whi[1], x1);
+    }
+  }
+  for (uint f = 0u; f < 2u; f++) {
+    for (uint a = 0u; a < 8u; a++) {
+      float s = subgroupAdd(acc[f * 8u + a]);
+      if (lane == 0u) b2.y[obase + a * n_out + o0 + f] = s;
+    }
+  }
+}

@@ -1,0 +1,58 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Vectorized vec4 Q8_0 r8 batched matmul: decodes each 32-weight block ONCE and reuses across 8 rows.
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { uint w[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { vec4 x4[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { float y[]; } b2;
+
+int s8i(uint x) { int v = int(x & 255u); return (v ^ 128) - 128; }
+#include "inc/ld32e_b0.inc"
+vec4 unpack_i8x4(uint q) {
+  return vec4(float(s8i(q)), float(s8i(q >> 8u)), float(s8i(q >> 16u)), float(s8i(q >> 24u)));
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint warp = gl_SubgroupID;
+  uint warps = gl_NumSubgroups;
+  uint n_in = pc.p[0], n_out = pc.p[1], row_bytes = pc.p[3];
+  uint o0 = (gl_WorkGroupID.x * warps + warp) * 2u;
+  uint wbase = pc.o[0];
+  uint xbase = pc.o[1] >> 4;
+  uint xstep = n_in >> 2;
+  uint obase = pc.o[2] >> 2;
+
+  uint part = lane & 3u;
+  uint blk_l = lane >> 2; // 0..7 blocks per 256-weight step
+
+  float acc[16];
+  for (int i = 0; i < 16; i++) acc[i] = 0.0;
+  for (uint k0 = 0u; k0 < n_in; k0 += 256u) {
+    uint kb = (k0 >> 5) + blk_l;
+    vec4 v0[2], v1[2];
+    for (uint f = 0u; f < 2u; f++) {
+      uint b = wbase + (o0 + f) * row_bytes + kb * 34u;
+      uint dw = b0.w[b >> 2] >> ((b & 2u) * 8u);
+      float d = unpackHalf2x16(dw).x;
+      v0[f] = unpack_i8x4(ld32e(b + 2u + 8u * part)) * d;
+      v1[f] = unpack_i8x4(ld32e(b + 6u + 8u * part)) * d;
+    }
+    uint xi0 = xbase + kb * 8u + 2u * part;
+    for (uint a = 0u; a < 8u; a++) {
+      uint xi = xi0 + a * xstep;
+      vec4 x0 = b1.x4[xi];
+      vec4 x1 = b1.x4[xi + 1u];
+      acc[a]      += dot(v0[0], x0) + dot(v1[0], x1);
+      acc[8u + a] += dot(v0[1], x0) + dot(v1[1], x1);
+    }
+  }
+  for (uint f = 0u; f < 2u; f++) {
+    for (uint a = 0u; a < 8u; a++) {
+      float s = subgroupAdd(acc[f * 8u + a]);
+      if (lane == 0u) b2.y[obase + a * n_out + o0 + f] = s;
+    }
+  }
+}

@@ -1,0 +1,90 @@
+[
+  {
+    "id": "arith_1",
+    "category": "arithmetic",
+    "chat": false,
+    "prompt": "Compute 347 * 28 step by step and finish with the exact integer.\n347 * 20 =",
+    "n_predict": 64
+  },
+  {
+    "id": "arith_2",
+    "category": "arithmetic",
+    "chat": false,
+    "prompt": "What is the sum of all prime numbers less than 30? List them and add carefully: 2 + 3 + 5 +",
+    "n_predict": 64
+  },
+  {
+    "id": "logic_1",
+    "category": "reasoning",
+    "chat": false,
+    "prompt": "If all bloops are razzies and some razzies are lazzies, does it follow that all bloops are lazzies? Answer with Yes or No and a one-sentence explanation.\nAnswer:",
+    "n_predict": 64
+  },
+  {
+    "id": "logic_2",
+    "category": "reasoning",
+    "chat": false,
+    "prompt": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Explain briefly.\nSolution:",
+    "n_predict": 64
+  },
+  {
+    "id": "code_1",
+    "category": "coding",
+    "chat": false,
+    "prompt": "Write a concise Python function `is_palindrome(s: str) -> bool` that ignores case and non-alphanumeric characters.\n```python\ndef is_palindrome(s: str) -> bool:\n",
+    "n_predict": 64
+  },
+  {
+    "id": "code_2",
+    "category": "coding",
+    "chat": false,
+    "prompt": "Write a Python function `fib(n: int) -> int` using iterative DP with O(1) space.\n```python\ndef fib(n: int) -> int:\n",
+    "n_predict": 64
+  },
+  {
+    "id": "fact_1",
+    "category": "factual",
+    "chat": false,
+    "prompt": "The capital of France is Paris. The capital of Japan is Tokyo. The capital of Australia is",
+    "n_predict": 32
+  },
+  {
+    "id": "fact_2",
+    "category": "factual",
+    "chat": false,
+    "prompt": "In linear algebra, the determinant of a 2x2 matrix [[a, b], [c, d]] equals",
+    "n_predict": 48
+  },
+  {
+    "id": "chat_1",
+    "category": "chat",
+    "chat": true,
+    "prompt": "Give a one-sentence definition of a hash table.",
+    "n_predict": 64
+  },
+  {
+    "id": "chat_2",
+    "category": "chat",
+    "chat": true,
+    "prompt": "List the first 5 Fibonacci numbers starting from 0, separated by commas.",
+    "n_predict": 64
+  },
+  {
+    "id": "niah_2k",
+    "category": "niah",
+    "chat": false,
+    "niah_target_tokens": 2000,
+    "needle": "739412",
+    "needle_depth": 0.45,
+    "n_predict": 32
+  },
+  {
+    "id": "niah_8k",
+    "category": "niah",
+    "chat": false,
+    "niah_target_tokens": 8000,
+    "needle": "582904",
+    "needle_depth": 0.62,
+    "n_predict": 32
+  }
+]

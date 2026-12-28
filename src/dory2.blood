@@ -1,0 +1,1755 @@
+/// NVIDIA Nemotron-Labs Dory 2.0 4B (`dory2`) loader, host-precomputed loop conditioning,
+/// hybrid Gated DeltaProduct + NoPE GQA + relu2 MLP graph, and greedy/sampling CLI.
+///
+/// Key efficiency choices:
+/// - Loop conditioning (`build_condition` + all `loop_*` Q8_0 projections) depends only on
+///   `(loop_idx, n_loops)`, so we compute all conditioning vectors ONCE in FP32 on CPU at
+///   graph open (~5 ms) and upload a single `cond_buf` (~4 MiB), eliminating ~283 MB/token
+///   of redundant Q8_0 reads and ~440 dispatches/token at `k=4`.
+/// - `last_loop` shares only the 3 recurrent full-attention KV caches (`blk.{19,26,33}` -> 6 total
+///   KV layers at any `k`), while GDP recurrent states and conv1d histories stay per virtual layer.
+/// - Reuses `bcpp`'s existing Q4_K/Q6_K/Q8_0/F32 matmul & embedding pipelines and generic
+///   `lfm3_attn` / `lfm3_attn_q4` NoPE-compatible attention shaders (`window == 0`).
+namespace bcpp
+
+pub const DORY2_GDP: u32 = 0
+pub const DORY2_ATTN: u32 = 1
+pub const DORY2_MLP: u32 = 2
+pub const DORY2_CHUNK: u32 = 128
+pub const DORY2_KV_FP16: u32 = 0
+pub const DORY2_KV_Q8: u32 = 1
+pub const DORY2_KV_T3: u32 = 2
+priv const DORY2_T3_PIN_CAP: u64 = 196
+
+@derive(Copy)
+pub struct Dory2Linear {
+    pub weight: TensorRef
+    pub bias: TensorRef
+}
+
+@derive(Copy)
+pub struct Dory2Layer {
+    pub kind: u32
+    pub physical: u32
+    pub kv_slot: u32
+    pub gdp_slot: u32
+    pub conditioned: bool
+    pub attn_norm: TensorRef
+    // Conditioning tensors (physical >= n_input)
+    pub loop_gamma: Dory2Linear
+    pub loop_beta: Dory2Linear
+    pub loop_gate: Dory2Linear
+    pub adapter_gate: Dory2Linear
+    pub adapter_down: TensorRef
+    pub adapter_up: TensorRef
+    // MLP ('-')
+    pub ffn_up: TensorRef
+    pub ffn_down: TensorRef
+    // NoPE GQA ('*')
+    pub attn_q: TensorRef
+    pub attn_k: TensorRef
+    pub attn_v: TensorRef
+    pub attn_output: TensorRef
+    // Gated DeltaProduct ('M')
+    pub attn_gate: TensorRef
+    pub ssm_alpha: TensorRef
+    pub ssm_beta: TensorRef
+    pub ssm_a: TensorRef
+    pub ssm_dt: TensorRef
+    pub ssm_conv1d: TensorRef
+    pub ssm_norm: TensorRef
+    pub ssm_out: TensorRef
+}
+
+pub struct Dory2Meta {
+    pub config: Config
+    pub names: Vec<str>
+    pub refs: Vec<TensorRef>
+    pub layers: Vec<Dory2Layer>
+    pub token_embd: TensorRef
+    pub output_norm: TensorRef
+    pub output: TensorRef
+    pub cond_up: Dory2Linear
+    pub cond_down: Dory2Linear
+    pub entry_norm: TensorRef
+    pub entry_gamma: Dory2Linear
+    pub entry_beta: Dory2Linear
+    pub exit_gate: Dory2Linear
+    pub input_mix: Dory2Linear
+    pub state_update: Dory2Linear
+    pub state_alpha: TensorRef
+    pub n_input: u32
+    pub n_recurrent: u32
+    pub n_output: u32
+    pub default_loops: u32
+    pub max_loops: u32
+    pub n_cond: u32
+    pub adapter_rank: u32
+    pub input_mixing: bool
+    pub default_last_loop: bool
+    pub pattern: str
+    pub context_length: u32
+    pub ssm_d_conv: u32
+    pub ssm_d_inner: u32
+    pub ssm_d_state: u32
+    pub ssm_dt_rank: u32
+    pub ssm_n_group: u32
+    pub ssm_n_householder: u32
+}
+
+pub struct Dory2Model {
+    pub meta: Dory2Meta
+    pub buf: Buf
+    pub file_len: u64
+    pub head: Vec<u8>
+}
+
+priv fn d2_none() -> TensorRef { TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 } }
+priv fn d2_none_lin() -> Dory2Linear { Dory2Linear { weight: d2_none(), bias: d2_none() } }
+priv fn d2_at(b: Buf, off: u64) -> At { At { buf: b, off: off } }
+
+priv fn d2_need_u32(head: [u8], key: str) -> u32 fails { GpuError } {
+    let .Some(v) = gguf.get_u32(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+priv fn d2_need_f32(head: [u8], key: str) -> f32 fails { GpuError } {
+    let .Some(v) = gguf.get_f32(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+priv fn d2_need_str(head: [u8], key: str) -> str fails { GpuError } {
+    let .Some(v) = gguf.get_str(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+priv fn d2_need_bool(head: [u8], key: str) -> bool fails { GpuError } {
+    let .Some(v) = gguf.get_bool(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+
+priv fn d2_weight_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 12 || t == 14 || t == 30 }
+
+priv fn d2_to_ref(t: gguf.TensorInfo, data_offset: u64) -> TensorRef {
+    let n_out: u64 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+    TensorRef {
+        off: data_offset + t.offset,
+        ggml_type: t.elem_type,
+        n_in: t.dims[0].to_u32(),
+        n_out: n_out.to_u32(),
+        row_bytes: (t.byte_len / n_out).to_u32(),
+    }
+}
+
+priv fn d2_need_tensor(index: Map<str, u64>, refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let .Some(i) = index.lookup(name) else { fail GpuError { message: "missing tensor $name" } }
+    refs[i]
+}
+priv fn d2_need_weight(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
+    let t = d2_need_tensor(index, refs, name)?
+    if !d2_weight_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} in $name" }
+    }
+    if t.n_in != want_in || t.n_out != want_out {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, $want_out]" }
+    }
+    t
+}
+priv fn d2_need_f32_vec(index: Map<str, u64>, refs: [TensorRef], name: str, want: u32) -> TensorRef fails { GpuError } {
+    let t = d2_need_tensor(index, refs, name)?
+    if t.ggml_type != 0 || t.n_in != want || t.n_out != 1 {
+        fail GpuError { message: "unexpected shape or type for $name, want F32 [$want, 1]" }
+    }
+    t
+}
+priv fn d2_need_lin(index: Map<str, u64>, refs: [TensorRef], base: str, want_in: u32, want_out: u32) -> Dory2Linear fails { GpuError } {
+    Dory2Linear {
+        weight: d2_need_weight(index, refs, "${base}.weight", want_in, want_out)?,
+        bias: d2_need_f32_vec(index, refs, "${base}.bias", want_out)?,
+    }
+}
+
+pub fn parse_dory2_meta(head: [u8], file_len: u64) -> Dory2Meta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "invalid GGUF header: ${std.text.show(info.status)}" } }
+    let arch = d2_need_str(head, "general.architecture")?
+    if arch != "dory2" { fail GpuError { message: "unsupported architecture $arch, want dory2" } }
+
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<TensorRef> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
+        if !d2_weight_ok(t.elem_type) && t.elem_type != 0 {
+            fail GpuError { message: "unsupported tensor type ${t.elem_type} in $name" }
+        }
+        let start = info.data_offset + t.offset
+        let end = start + t.byte_len
+        if end < start || end > file_len { fail GpuError { message: "tensor $name extends past EOF" } }
+        if index.contains(name) { fail GpuError { message: "duplicate tensor $name" } }
+        index.insert(name.clone(), names.len())
+        names.push(name)
+        refs.push(d2_to_ref(t, info.data_offset))
+    }
+
+    let n_physical = d2_need_u32(head, "dory2.block_count")?
+    let n_embd = d2_need_u32(head, "dory2.embedding_length")?
+    let n_ff = d2_need_u32(head, "dory2.feed_forward_length")?
+    let heads = d2_need_u32(head, "dory2.attention.head_count")?
+    let kv_heads = d2_need_u32(head, "dory2.attention.head_count_kv")?
+    let head_dim = d2_need_u32(head, "dory2.attention.key_length")?
+    let norm_eps = d2_need_f32(head, "dory2.attention.layer_norm_rms_epsilon")?
+    let context_length = d2_need_u32(head, "dory2.context_length")?
+    let n_input = d2_need_u32(head, "dory2.input_layer_count")?
+    let n_recurrent = d2_need_u32(head, "dory2.recurrent_layer_count")?
+    let n_output = d2_need_u32(head, "dory2.output_layer_count")?
+    let default_loops = d2_need_u32(head, "dory2.num_loops")?
+    let n_cond = d2_need_u32(head, "dory2.loop_conditioning.hidden_size")?
+    let max_loops = d2_need_u32(head, "dory2.loop_conditioning.max_loops")?
+    let adapter_rank = d2_need_u32(head, "dory2.loop_adapter_rank")?
+    let input_mixing = d2_need_bool(head, "dory2.loop_input_mixing")?
+    let pattern = d2_need_str(head, "dory2.layer_pattern")?
+    let cache_mode = d2_need_str(head, "dory2.recurrent_kv_cache_mode")?
+    let ssm_d_conv = d2_need_u32(head, "dory2.ssm.conv_kernel")?
+    let ssm_d_inner = d2_need_u32(head, "dory2.ssm.inner_size")?
+    let ssm_d_state = d2_need_u32(head, "dory2.ssm.state_size")?
+    let ssm_dt_rank = d2_need_u32(head, "dory2.ssm.time_step_rank")?
+    let ssm_n_group = d2_need_u32(head, "dory2.ssm.group_count")?
+    let ssm_n_householder = d2_need_u32(head, "dory2.ssm.householder_count")?
+
+    if n_input + n_recurrent + n_output != n_physical || pattern.len() != n_physical.to_u64() {
+        fail GpuError { message: "Dory 2.0 layer counts do not match layer_pattern" }
+    }
+    if cache_mode != "per_loop" && cache_mode != "last_loop" {
+        fail GpuError { message: "invalid dory2.recurrent_kv_cache_mode: $cache_mode" }
+    }
+    if ssm_d_conv != 4 || ssm_n_householder == 0 || ssm_n_householder > 8 || ssm_d_state > 64 || (ssm_d_inner / ssm_dt_rank) > 32 {
+        fail GpuError { message: "unsupported Dory 2.0 GDP dimensions" }
+    }
+
+    let token_embd = d2_need_tensor(index, refs, "token_embd.weight")?
+    if !d2_weight_ok(token_embd.ggml_type) || token_embd.n_in != n_embd {
+        fail GpuError { message: "bad token_embd.weight" }
+    }
+    let n_vocab = token_embd.n_out
+    let output_norm = d2_need_f32_vec(index, refs, "output_norm.weight", n_embd)?
+    let output = if index.contains("output.weight") {
+        d2_need_weight(index, refs, "output.weight", n_embd, n_vocab)?
+    } else { token_embd }
+
+    let cond_up = d2_need_lin(index, refs, "loop_cond_up", 2 * n_cond, n_cond)?
+    let cond_down = d2_need_lin(index, refs, "loop_cond_down", n_cond, n_cond)?
+    let entry_norm = d2_need_f32_vec(index, refs, "loop_entry_norm.weight", n_embd)?
+    let entry_gamma = d2_need_lin(index, refs, "loop_entry_gamma", n_cond, n_embd)?
+    let entry_beta = d2_need_lin(index, refs, "loop_entry_beta", n_cond, n_embd)?
+    let exit_gate = d2_need_lin(index, refs, "loop_exit_gate", n_cond, n_embd)?
+    let input_mix = if input_mixing { d2_need_lin(index, refs, "loop_input_mix", n_cond, n_embd)? } else { d2_none_lin() }
+    let state_update = d2_need_lin(index, refs, "state_update", n_embd, n_embd)?
+    let state_alpha = d2_need_f32_vec(index, refs, "state_alpha.weight", n_embd)?
+
+    let kd = ssm_n_group * ssm_d_state
+    let vd = ssm_d_inner
+    let cd = ssm_n_householder * vd + (ssm_n_householder + 1) * kd
+    let pbytes = std.bytes.of_str(pattern)
+    let none = d2_none()
+    let layers: Vec<Dory2Layer> = []
+    for p in 0u32..n_physical {
+        let ch = pbytes[p.to_u64()]
+        let kind = if ch == 'M' { DORY2_GDP } else if ch == '*' { DORY2_ATTN } else if ch == '-' { DORY2_MLP } else {
+            fail GpuError { message: "unknown Dory 2.0 layer kind at $p" }
+        }
+        let pref = "blk.$p."
+        let conditioned = p >= n_input
+        let lg = if conditioned { d2_need_lin(index, refs, "${pref}loop_gamma", n_cond, n_embd)? } else { d2_none_lin() }
+        let lb = if conditioned { d2_need_lin(index, refs, "${pref}loop_beta", n_cond, n_embd)? } else { d2_none_lin() }
+        let lgt = if conditioned { d2_need_lin(index, refs, "${pref}loop_gate", n_cond, n_embd)? } else { d2_none_lin() }
+        let ag = if conditioned && adapter_rank > 0 { d2_need_lin(index, refs, "${pref}loop_adapter_gate", n_cond, adapter_rank)? } else { d2_none_lin() }
+        let ad = if conditioned && adapter_rank > 0 { d2_need_weight(index, refs, "${pref}loop_adapter_down.weight", n_embd, adapter_rank)? } else { none }
+        let au = if conditioned && adapter_rank > 0 { d2_need_weight(index, refs, "${pref}loop_adapter_up.weight", adapter_rank, n_embd)? } else { none }
+
+        let ly = Dory2Layer {
+            kind: kind,
+            physical: p,
+            kv_slot: 0,
+            gdp_slot: 0,
+            conditioned: conditioned,
+            attn_norm: d2_need_f32_vec(index, refs, "${pref}attn_norm.weight", n_embd)?,
+            loop_gamma: lg,
+            loop_beta: lb,
+            loop_gate: lgt,
+            adapter_gate: ag,
+            adapter_down: ad,
+            adapter_up: au,
+            ffn_up: if kind == DORY2_MLP { d2_need_weight(index, refs, "${pref}ffn_up.weight", n_embd, n_ff)? } else { none },
+            ffn_down: if kind == DORY2_MLP { d2_need_weight(index, refs, "${pref}ffn_down.weight", n_ff, n_embd)? } else { none },
+            attn_q: if kind == DORY2_ATTN {
+                d2_need_weight(index, refs, "${pref}attn_q.weight", n_embd, heads * head_dim)?
+            } else if kind == DORY2_GDP {
+                d2_need_weight(index, refs, "${pref}attn_q.weight", n_embd, kd)?
+            } else { none },
+            attn_k: if kind == DORY2_ATTN {
+                d2_need_weight(index, refs, "${pref}attn_k.weight", n_embd, kv_heads * head_dim)?
+            } else if kind == DORY2_GDP {
+                d2_need_weight(index, refs, "${pref}attn_k.weight", n_embd, ssm_n_householder * kd)?
+            } else { none },
+            attn_v: if kind == DORY2_ATTN {
+                d2_need_weight(index, refs, "${pref}attn_v.weight", n_embd, kv_heads * head_dim)?
+            } else if kind == DORY2_GDP {
+                d2_need_weight(index, refs, "${pref}attn_v.weight", n_embd, ssm_n_householder * vd)?
+            } else { none },
+            attn_output: if kind == DORY2_ATTN { d2_need_weight(index, refs, "${pref}attn_output.weight", heads * head_dim, n_embd)? } else { none },
+            attn_gate: if kind == DORY2_GDP { d2_need_weight(index, refs, "${pref}attn_gate.weight", n_embd, vd)? } else { none },
+            ssm_alpha: if kind == DORY2_GDP { d2_need_weight(index, refs, "${pref}ssm_alpha.weight", n_embd, ssm_dt_rank)? } else { none },
+            ssm_beta: if kind == DORY2_GDP { d2_need_weight(index, refs, "${pref}ssm_beta.weight", n_embd, ssm_n_householder * ssm_dt_rank)? } else { none },
+            ssm_a: if kind == DORY2_GDP { d2_need_f32_vec(index, refs, "${pref}ssm_a", ssm_dt_rank)? } else { none },
+            ssm_dt: if kind == DORY2_GDP { d2_need_f32_vec(index, refs, "${pref}ssm_dt.bias", ssm_dt_rank)? } else { none },
+            ssm_conv1d: if kind == DORY2_GDP {
+                let cw = d2_need_tensor(index, refs, "${pref}ssm_conv1d.weight")?
+                if cw.ggml_type != 0 || cw.n_in != ssm_d_conv || cw.n_out != cd {
+                    fail GpuError { message: "bad shape for ${pref}ssm_conv1d.weight" }
+                }
+                cw
+            } else { none },
+            ssm_norm: if kind == DORY2_GDP { d2_need_f32_vec(index, refs, "${pref}ssm_norm.weight", vd)? } else { none },
+            ssm_out: if kind == DORY2_GDP { d2_need_weight(index, refs, "${pref}ssm_out.weight", vd, n_embd)? } else { none },
+        }
+        layers.push(ly)
+    }
+
+    let eos = d2_need_u32(head, "tokenizer.ggml.eos_token_id")?
+    let config = Config {
+        split_rope: false,
+        layers: n_physical,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        heads: heads,
+        kv_heads: kv_heads,
+        head_dim: head_dim,
+        n_vocab: n_vocab,
+        bos: bos_id(head, eos)?,
+        eos: eos,
+        rope_base: 10000.0f32,
+        norm_eps: norm_eps,
+        data_offset: info.data_offset,
+    }
+    Dory2Meta {
+        config: config, names: names, refs: refs, layers: layers,
+        token_embd: token_embd, output_norm: output_norm, output: output,
+        cond_up: cond_up, cond_down: cond_down,
+        entry_norm: entry_norm, entry_gamma: entry_gamma, entry_beta: entry_beta,
+        exit_gate: exit_gate, input_mix: input_mix,
+        state_update: state_update, state_alpha: state_alpha,
+        n_input: n_input, n_recurrent: n_recurrent, n_output: n_output,
+        default_loops: default_loops, max_loops: max_loops,
+        n_cond: n_cond, adapter_rank: adapter_rank, input_mixing: input_mixing,
+        default_last_loop: cache_mode == "last_loop",
+        pattern: pattern, context_length: context_length,
+        ssm_d_conv: ssm_d_conv, ssm_d_inner: ssm_d_inner, ssm_d_state: ssm_d_state,
+        ssm_dt_rank: ssm_dt_rank, ssm_n_group: ssm_n_group, ssm_n_householder: ssm_n_householder,
+    }
+}
+
+pub fn Dory2Model.open(g: Gpu, path: str) -> Dory2Model needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    let n = if file_len < 16_777_216u64 { file_len } else { 16_777_216u64 }
+    let head: Vec<u8> = []
+    while true {
+        head = Vec.filled(n, 0u8)
+        buf.read(0, mut head)?
+        let info = gguf.inspect(head, file_len)
+        if info.status == gguf.Status.NeedMoreBytes && n < file_len {
+            n = if n * 2 < file_len { n * 2 } else { file_len }
+            continue
+        }
+        break
+    }
+    let meta = parse_dory2_meta(head, file_len)?
+    Dory2Model { meta: meta, buf: buf, file_len: file_len, head: head }
+}
+
+pub fn Dory2Model.info_text(m: Dory2Model) -> str {
+    let mt = m.meta
+    let c = mt.config
+    "architecture dory2\nphysical_layers ${c.layers} (input ${mt.n_input}, recurrent ${mt.n_recurrent}, output ${mt.n_output})\nloops ${mt.default_loops} (max ${mt.max_loops})\nn_embd ${c.n_embd}\nn_ff ${c.n_ff}\nheads ${c.heads}\nkv_heads ${c.kv_heads}\nhead_dim ${c.head_dim}\nn_vocab ${c.n_vocab}\ncontext_length ${mt.context_length}\ngdp hv=${mt.ssm_dt_rank} sv=${mt.ssm_d_inner / mt.ssm_dt_rank} hk=${mt.ssm_n_group} sk=${mt.ssm_d_state} m=${mt.ssm_n_householder} conv=${mt.ssm_d_conv}\ntensors ${mt.refs.len()}\n"
+}
+
+// ------------------------------------------------------------------------------------------------
+// Host-side FP16 / Q8_0 / F32 linear evaluator for precomputing static loop conditioning tables.
+
+priv fn d2_f16_to_f32(h: u16) -> f32 {
+    let sign = (h.to_u32() & 0x8000u32) << 16
+    let exp = (h.to_u32() >> 10) & 0x1Fu32
+    let mant = h.to_u32() & 0x3FFu32
+    if exp == 0u32 {
+        if mant == 0u32 { return std.f32.from_bits(sign) }
+        let e: i32 = 1
+        while (mant & 0x400u32) == 0u32 { mant <<= 1; e -= 1 }
+        mant &= 0x3FFu32
+        return std.f32.from_bits(sign | ((e + 112).to_u32() << 23) | (mant << 13))
+    }
+    if exp == 31u32 { return std.f32.from_bits(sign | 0x7F800000u32 | (mant << 13)) }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23) | (mant << 13))
+}
+
+priv fn d2_rd_i8(b: u8) -> f32 {
+    let v = b.to_i32()
+    (if v >= 128 { v - 256 } else { v }).to_f32()
+}
+
+priv fn d2_softplus(x: f32) -> f32 {
+    if x > 20.0f32 { x } else { std.f64.ln(1.0 + std.f64.exp(x.to_f64())).to_f32() }
+}
+
+priv fn d2_silu(x: f32) -> f32 {
+    let e = std.f64.exp((-x).to_f64())
+    (x.to_f64() / (1.0 + e)).to_f32()
+}
+
+priv fn d2_eval_linear(buf: Buf, lin: Dory2Linear, x: [f32], bias_add: f32, mut out: Vec<f32>) needs { GpuSys } fails { GpuError } {
+    let t = lin.weight
+    let n_in = t.n_in.to_u64()
+    let n_out = t.n_out.to_u64()
+    let wb: Vec<u8> = Vec.filled(n_out * t.row_bytes.to_u64(), 0u8)
+    let bb: Vec<u8> = Vec.filled(n_out * 4, 0u8)
+    buf.read(t.off, mut wb)?
+    buf.read(lin.bias.off, mut bb)?
+    out.clear()
+    let rb = t.row_bytes.to_u64()
+    for r in 0u64..n_out {
+        let roff = r * rb
+        let acc = 0.0f32
+        if t.ggml_type == 8u32 {
+            // Q8_0: 32 elems per block, 2B f16 scale + 32 i8
+            let nb = n_in / 32u64
+            for bk in 0u64..nb {
+                let bo = roff + bk * 34u64
+                let d = d2_f16_to_f32(std.bytes.load_u16_le(wb, bo))
+                let s = 0.0f32
+                let xb = bk * 32u64
+                for i in 0u64..32u64 {
+                    s += d2_rd_i8(wb[bo + 2u64 + i]) * x[xb + i]
+                }
+                acc += d * s
+            }
+        } else if t.ggml_type == 0u32 {
+            for i in 0u64..n_in { acc += std.f32.from_bits(std.bytes.load_u32_le(wb, roff + 4u64 * i)) * x[i] }
+        } else if t.ggml_type == 1u32 {
+            for i in 0u64..n_in { acc += d2_f16_to_f32(std.bytes.load_u16_le(wb, roff + 2u64 * i)) * x[i] }
+        } else {
+            fail GpuError { message: "d2_eval_linear: unsupported conditioning weight type ${t.ggml_type}" }
+        }
+        let b = std.f32.from_bits(std.bytes.load_u32_le(bb, 4u64 * r))
+        out.push(acc + b + bias_add)
+    }
+}
+
+priv fn d2_build_condition(buf: Buf, mt: Dory2Meta, progress: f32, budget: f32) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let half = (mt.n_cond / 2u32).to_u64()
+    let ln100 = std.f64.ln(100.0)
+    let raw: Vec<f32> = Vec.filled(4u64 * half, 0.0f32)
+    for i in 0u64..half {
+        let freq = std.f64.exp(i.to_f64() * (-ln100 / half.to_f64()))
+        let ap = 100.0 * progress.to_f64() * freq
+        let ab = 100.0 * budget.to_f64() * freq
+        raw[i] = std.f64.cos(ap).to_f32()
+        raw[half + i] = std.f64.sin(ap).to_f32()
+        raw[2u64 * half + i] = std.f64.cos(ab).to_f32()
+        raw[3u64 * half + i] = std.f64.sin(ab).to_f32()
+    }
+    let mid: Vec<f32> = []
+    d2_eval_linear(buf, mt.cond_up, raw, 0.0f32, mut mid)?
+    for i in 0u64..mid.len() { mid[i] = d2_silu(mid[i]) }
+    let out: Vec<f32> = []
+    d2_eval_linear(buf, mt.cond_down, mid, 0.0f32, mut out)?
+    out
+}
+
+priv fn d2_push_f32s(mut dst: Vec<u8>, xs: [f32]) -> u64 {
+    let off = dst.len()
+    for x in xs { dst.push_u32_le(x.to_bits()) }
+    // 256-byte align for Vulkan minStorageBufferOffsetAlignment
+    while (dst.len() & 255u64) != 0u64 { dst.push(0u8) }
+    off
+}
+
+@derive(Copy)
+priv struct Dory2SeamOffs {
+    entry_gamma: u64
+    entry_beta: u64
+    input_mix: u64
+    exit_gate: u64
+}
+
+@derive(Copy)
+priv struct Dory2CondOffs {
+    gamma: u64
+    beta: u64
+    gate: u64
+    adapter_gate: u64
+}
+
+pub struct Dory2Graph {
+    pub config: Config
+    pub max_ctx: u32
+    pub n_loops: u32
+    pub last_loop: bool
+    pub kv_quant: u32
+    pub kv_box_prune: bool
+    pub kv_bytes: u64
+    pub pos: u32
+    pub kv_layers: u32
+    pub gdp_layers: u32
+    priv n_blocks: u32
+    priv g: Gpu
+    priv w: Buf
+    priv mt: Dory2Meta
+    priv phys_layers: Vec<Dory2Layer>
+    priv kv_slot_map: Vec<u32>   // virtual_il -> kv cache slot
+    priv gdp_slot_map: Vec<u32>  // virtual_il -> gdp/conv slot
+    priv seam_offs: Vec<Dory2SeamOffs>
+    priv cond_offs: Vec<Dory2CondOffs>
+    priv zero_off: u64
+    priv alpha_off: u64
+    priv ops: OpsPipes
+    priv mm: MatmulPipes
+    priv mm_r8: MatmulPipes
+    priv mm_r16: MatmulPipes
+    priv mm_pre: MatmulPrePipes
+    priv p_adaln: Pipe
+    priv p_elem: Pipe
+    priv p_conv: Pipe
+    priv p_recur: Pipe
+    priv p_gnorm: Pipe
+    priv p_kv_store: Pipe
+    priv p_attn: Pipe
+    priv p_attn_q4: Pipe
+    priv p_kv_store_q8: Pipe
+    priv p_attn_q8: Pipe
+    priv p_kv_store_t3: Pipe
+    priv p_attn_t3: Pipe
+    priv p_attn_t3_pre: Pipe
+    priv cond_buf: Buf
+    priv kv_k: Buf
+    priv kv_v: Buf
+    priv t3_k: Buf
+    priv t3_v: Buf
+    priv t3_pin_k: Buf
+    priv t3_pin_v: Buf
+    priv t3_box_k: Buf
+    priv gdp_conv_st: Buf
+    priv gdp_st: Buf
+    priv x: Buf
+    priv input_h: Buf
+    priv state: Buf
+    priv loop_in: Buf
+    priv xn: Buf
+    priv tmp: Buf
+    priv su_out: Buf
+    priv ad_h: Buf
+    priv q: Buf
+    priv k: Buf
+    priv v: Buf
+    priv z: Buf
+    priv a_raw: Buf
+    priv b_raw: Buf
+    priv conv_out: Buf
+    priv att: Buf
+    priv o: Buf
+    priv ffn_up: Buf
+    priv ffn_act: Buf
+    priv logits: Buf
+    priv argmax: Buf
+    priv tokens: Buf
+    priv positions: Buf
+    priv row_base: Buf
+    priv eog: Vec<u32>
+    priv spec_slots: u32
+    priv conv_st_bytes: u64
+    priv gdp_st_bytes: u64
+    priv t3_pin_bytes: u64
+    priv t3_pin_snap_k: Buf
+    priv t3_pin_snap_v: Buf
+    priv snap_active: bool
+    priv step_cb: Option<Enc>
+    priv persist_tried: bool
+}
+
+pub fn Dory2Graph.open_shared(g: Gpu, w: Buf, mt: Dory2Meta, max_ctx: u32, n_loops: u32, last_loop: bool, kv_quant: u32, kv_box_prune: bool, spec_slots: u32) -> Dory2Graph needs { GpuSys } fails { GpuError } {
+    let c = mt.config
+    if max_ctx == 0 || max_ctx > mt.context_length {
+        fail GpuError { message: "context $max_ctx out of range 1..${mt.context_length}" }
+    }
+    if n_loops == 0 || n_loops > 8 {
+        fail GpuError { message: "n_loops $n_loops out of range 1..8" }
+    }
+    if kv_quant > DORY2_KV_T3 {
+        fail GpuError { message: "unknown kv_quant $kv_quant" }
+    }
+    if kv_quant != DORY2_KV_FP16 && c.head_dim != 128u32 {
+        fail GpuError { message: "q8_0/turbo3 KV cache requires head_dim == 128" }
+    }
+    let s = Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let ops = OpsPipes.open(g, s)?
+    let mm = MatmulPipes.open(g, s)?
+    let mm_r8 = MatmulPipes.open(g, Shape { rows: 8, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })?
+    let mm_r16 = MatmulPipes.open(g, Shape { rows: 16, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })?
+    let mm_pre = MatmulPrePipes.open(g, s)?
+    let z5 = [0u32, 0, 0, 0, 0]
+    let p_adaln = g.pipeline("dory2_adaln", z5)?
+    let p_elem = g.pipeline("dory2_elem", z5)?
+    let p_conv = g.pipeline("dory2_gdp_conv", z5)?
+    let p_recur = g.pipeline("dory2_gdp_recur", z5)?
+    let p_gnorm = g.pipeline("dory2_group_rmsnorm", z5)?
+    let p_kv_store = g.pipeline("dory2_kv_store", z5)?
+    let p_attn = g.pipeline("lfm3_attn", z5)?
+    let p_attn_q4 = g.pipeline("lfm3_attn_q4", z5)?
+    let p_kv_store_q8 = g.pipeline("dory2_kv_store_q8", z5)?
+    let p_attn_q8 = g.pipeline("dory2_attn_q8", z5)?
+    let p_kv_store_t3 = g.pipeline("dory2_kv_store_t3", z5)?
+    let p_attn_t3 = g.pipeline("dory2_attn_t3", z5)?
+    let p_attn_t3_pre = g.pipeline("dory2_attn_t3_pre", z5)?
+
+    // Virtual layer expansion & exact cache slot mapping
+    let kv_slot_map: Vec<u32> = []
+    let gdp_slot_map: Vec<u32> = []
+    let phys_for_kv: Map<u32, u32> = Map.new()
+    let kv_layers: u32 = 0
+    let gdp_layers: u32 = 0
+    let n_virtual = mt.n_input + mt.n_recurrent * n_loops + mt.n_output
+    for il in 0u32..n_virtual {
+        let p: u32 = if il < mt.n_input { il }
+            else if il < mt.n_input + mt.n_recurrent * n_loops { mt.n_input + ((il - mt.n_input) % mt.n_recurrent) }
+            else { mt.n_input + mt.n_recurrent + (il - mt.n_input - mt.n_recurrent * n_loops) }
+        let ly = mt.layers[p.to_u64()]
+        if ly.kind == DORY2_ATTN {
+            let rec_attn = p >= mt.n_input && p < mt.n_input + mt.n_recurrent
+            if rec_attn && last_loop {
+                if phys_for_kv.lookup(p) is .Some(slot) {
+                    kv_slot_map.push(slot)
+                } else {
+                    let sl = kv_layers
+                    phys_for_kv.insert(p, sl)
+                    kv_slot_map.push(sl)
+                    kv_layers += 1
+                }
+            } else {
+                kv_slot_map.push(kv_layers)
+                kv_layers += 1
+            }
+            gdp_slot_map.push(0)
+        } else if ly.kind == DORY2_GDP {
+            kv_slot_map.push(0)
+            gdp_slot_map.push(gdp_layers)
+            gdp_layers += 1
+        } else {
+            kv_slot_map.push(0)
+            gdp_slot_map.push(0)
+        }
+    }
+
+    // Host-precompute static conditioning table
+    let budget = (std.num.min(n_loops, mt.max_loops)).to_f32() / mt.max_loops.to_f32()
+    let cond_vecs: Vec<Vec<f32>> = []
+    for k in 0u32..n_loops {
+        let prog = (k + 1u32).to_f32() / n_loops.to_f32()
+        cond_vecs.push(d2_build_condition(w, mt, prog, budget)?)
+    }
+    let blob: Vec<u8> = []
+    let zeros_e: Vec<f32> = Vec.filled(c.n_embd.to_u64(), 0.0f32)
+    let zero_off = d2_push_f32s(mut blob, zeros_e)
+    let alpha_raw_b: Vec<u8> = Vec.filled(c.n_embd.to_u64() * 4, 0u8)
+    w.read(mt.state_alpha.off, mut alpha_raw_b)?
+    let alpha_v: Vec<f32> = []
+    for i in 0u64..c.n_embd.to_u64() {
+        alpha_v.push(d2_softplus(std.f32.from_bits(std.bytes.load_u32_le(alpha_raw_b, 4 * i))))
+    }
+    let alpha_off = d2_push_f32s(mut blob, alpha_v)
+
+    let seam_offs: Vec<Dory2SeamOffs> = []
+    let tmpv: Vec<f32> = []
+    for k in 0u32..n_loops {
+        let ck = cond_vecs[k.to_u64()]
+        d2_eval_linear(w, mt.entry_gamma, ck, 1.0f32, mut tmpv)?
+        let eg_off = d2_push_f32s(mut blob, tmpv)
+        d2_eval_linear(w, mt.entry_beta, ck, 0.0f32, mut tmpv)?
+        let eb_off = d2_push_f32s(mut blob, tmpv)
+        let im_off = if mt.input_mixing {
+            d2_eval_linear(w, mt.input_mix, ck, 0.0f32, mut tmpv)?
+            d2_push_f32s(mut blob, tmpv)
+        } else { zero_off }
+        let exit_bias = if k == 0u32 { 1.0f32 } else { 0.0f32 }
+        d2_eval_linear(w, mt.exit_gate, ck, exit_bias, mut tmpv)?
+        let ex_off = d2_push_f32s(mut blob, tmpv)
+        seam_offs.push(Dory2SeamOffs { entry_gamma: eg_off, entry_beta: eb_off, input_mix: im_off, exit_gate: ex_off })
+    }
+
+    // Per-virtual-layer conditioning offsets (for recurrent + output layers)
+    let cond_offs: Vec<Dory2CondOffs> = []
+    for il in 0u32..n_virtual {
+        if il < mt.n_input {
+            cond_offs.push(Dory2CondOffs { gamma: zero_off, beta: zero_off, gate: zero_off, adapter_gate: zero_off })
+        } else {
+            let p: u32 = if il < mt.n_input + mt.n_recurrent * n_loops {
+                mt.n_input + ((il - mt.n_input) % mt.n_recurrent)
+            } else {
+                mt.n_input + mt.n_recurrent + (il - mt.n_input - mt.n_recurrent * n_loops)
+            }
+            let k_idx: u32 = if il < mt.n_input + mt.n_recurrent * n_loops {
+                (il - mt.n_input) / mt.n_recurrent
+            } else {
+                n_loops - 1u32
+            }
+            let ly = mt.layers[p.to_u64()]
+            let ck = cond_vecs[k_idx.to_u64()]
+            d2_eval_linear(w, ly.loop_gamma, ck, 1.0f32, mut tmpv)?
+            let go = d2_push_f32s(mut blob, tmpv)
+            d2_eval_linear(w, ly.loop_beta, ck, 0.0f32, mut tmpv)?
+            let bo = d2_push_f32s(mut blob, tmpv)
+            d2_eval_linear(w, ly.loop_gate, ck, 1.0f32, mut tmpv)?
+            let gto = d2_push_f32s(mut blob, tmpv)
+            let ago = if mt.adapter_rank > 0 {
+                d2_eval_linear(w, ly.adapter_gate, ck, 0.0f32, mut tmpv)?
+                d2_push_f32s(mut blob, tmpv)
+            } else { zero_off }
+            cond_offs.push(Dory2CondOffs { gamma: go, beta: bo, gate: gto, adapter_gate: ago })
+        }
+    }
+    let cond_buf = g.buffer(blob.len())?
+    cond_buf.write(0, blob)?
+
+    let ch = DORY2_CHUNK.to_u64()
+    let E = c.n_embd.to_u64()
+    let ff = c.n_ff.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let kd = mt.ssm_n_group.to_u64() * mt.ssm_d_state.to_u64()
+    let vd = mt.ssm_d_inner.to_u64()
+    let mh = mt.ssm_n_householder.to_u64()
+    let hv = mt.ssm_dt_rank.to_u64()
+    let cd = mh * vd + (mh + 1) * kd
+    let ar = if mt.adapter_rank > 0 { mt.adapter_rank.to_u64() } else { 1u64 }
+
+    let n_blocks: u32 = if kv_quant == DORY2_KV_T3 && kv_box_prune { (max_ctx + 31u32) / 32u32 } else { 0u32 }
+    let kvl = kv_layers.to_u64()
+    let mctx = max_ctx.to_u64()
+    let g_u = c.kv_heads.to_u64()
+    let nb_u = n_blocks.to_u64()
+    let kv_k_bytes: u64 = if kv_quant == DORY2_KV_FP16 { kvl * mctx * gd * 2u64 }
+        else if kv_quant == DORY2_KV_Q8 { kvl * g_u * mctx * 33u64 * 4u64 }
+        else { 16u64 }
+    let t3_k_bytes: u64 = if kv_quant == DORY2_KV_T3 { kvl * g_u * mctx * 17u64 * 4u64 } else { 16u64 }
+    let t3_v_bytes: u64 = if kv_quant == DORY2_KV_T3 { kvl * g_u * mctx * 13u64 * 4u64 } else { 16u64 }
+    let t3_pin_bytes: u64 = if kv_quant == DORY2_KV_T3 { kvl * g_u * DORY2_T3_PIN_CAP * 128u64 * 2u64 } else { 16u64 }
+    let t3_box_bytes: u64 = if n_blocks > 0u32 { kvl * g_u * nb_u * 256u64 * 2u64 } else { 16u64 }
+    let total_kv_bytes: u64 = if kv_quant == DORY2_KV_T3 {
+        t3_k_bytes + t3_v_bytes + t3_pin_bytes * 2u64 + (if n_blocks > 0u32 { t3_box_bytes } else { 0u64 })
+    } else { kv_k_bytes * 2u64 }
+    let conv_st_bytes = gdp_layers.to_u64() * cd * 3u64 * 4u64
+    let gdp_st_bytes = gdp_layers.to_u64() * mt.ssm_d_state.to_u64() * vd * 4u64
+    let st_mult: u64 = 1u64 + spec_slots.to_u64()
+    let kv_k = g.buffer(kv_k_bytes)?
+    let kv_v = g.buffer(kv_k_bytes)?
+    let t3_k = g.buffer(t3_k_bytes)?
+    let t3_v = g.buffer(t3_v_bytes)?
+    let t3_pin_k = g.buffer(t3_pin_bytes)?
+    let t3_pin_v = g.buffer(t3_pin_bytes)?
+    let t3_box_k = g.buffer(t3_box_bytes)?
+    let pin_snap_sz: u64 = if spec_slots > 0u32 && kv_quant == DORY2_KV_T3 { t3_pin_bytes } else { 16u64 }
+    let t3_pin_snap_k = g.buffer(pin_snap_sz)?
+    let t3_pin_snap_v = g.buffer(pin_snap_sz)?
+    let gdp_conv_st = g.buffer(conv_st_bytes * st_mult)?
+    let gdp_st = g.buffer(gdp_st_bytes * st_mult)?
+    let logit_rows: u64 = if spec_slots > 0u32 { 8u64 } else { 1u64 }
+    // Zero-initialize live recurrent states
+    let zc: Vec<u8> = Vec.filled(std.num.min(conv_st_bytes, 1_048_576u64), 0u8)
+    let off: u64 = 0
+    while off < conv_st_bytes {
+        let tk = std.num.min(zc.len(), conv_st_bytes - off)
+        if tk == zc.len() { gdp_conv_st.write(off, zc)? } else { gdp_conv_st.write(off, zc[0..tk].clone())? }
+        off += tk
+    }
+    off = 0
+    while off < gdp_st_bytes {
+        let tk = std.num.min(zc.len(), gdp_st_bytes - off)
+        if tk == zc.len() { gdp_st.write(off, zc)? } else { gdp_st.write(off, zc[0..tk].clone())? }
+        off += tk
+    }
+
+    let phys_layers = mt.layers.clone()
+    Dory2Graph {
+        config: c, max_ctx: max_ctx, n_loops: n_loops, last_loop: last_loop,
+        kv_quant: kv_quant, kv_box_prune: kv_box_prune, kv_bytes: total_kv_bytes, pos: 0,
+        kv_layers: kv_layers, gdp_layers: gdp_layers, n_blocks: n_blocks,
+        g: g, w: w, mt: mt.clone(), phys_layers: phys_layers,
+        kv_slot_map: kv_slot_map, gdp_slot_map: gdp_slot_map,
+        seam_offs: seam_offs, cond_offs: cond_offs, zero_off: zero_off, alpha_off: alpha_off,
+        ops: ops, mm: mm, mm_r8: mm_r8, mm_r16: mm_r16, mm_pre: mm_pre,
+        p_adaln: p_adaln, p_elem: p_elem, p_conv: p_conv, p_recur: p_recur, p_gnorm: p_gnorm,
+        p_kv_store: p_kv_store, p_attn: p_attn, p_attn_q4: p_attn_q4,
+        p_kv_store_q8: p_kv_store_q8, p_attn_q8: p_attn_q8,
+        p_kv_store_t3: p_kv_store_t3, p_attn_t3: p_attn_t3, p_attn_t3_pre: p_attn_t3_pre,
+        cond_buf: cond_buf, kv_k: kv_k, kv_v: kv_v,
+        t3_k: t3_k, t3_v: t3_v, t3_pin_k: t3_pin_k, t3_pin_v: t3_pin_v, t3_box_k: t3_box_k,
+        gdp_conv_st: gdp_conv_st, gdp_st: gdp_st,
+        x: g.buffer(ch * E * 4)?,
+        input_h: g.buffer(ch * E * 4)?,
+        state: g.buffer(ch * E * 4)?,
+        loop_in: g.buffer(ch * E * 4)?,
+        xn: g.buffer(ch * E * 4)?,
+        tmp: g.buffer(ch * E * 4)?,
+        su_out: g.buffer(ch * E * 4)?,
+        ad_h: g.buffer(ch * ar * 4)?,
+        q: g.buffer(ch * std.num.max(hd, kd) * 4)?,
+        k: g.buffer(ch * std.num.max(gd, mh * kd) * 4)?,
+        v: g.buffer(ch * std.num.max(gd, mh * vd) * 4)?,
+        z: g.buffer(ch * vd * 4)?,
+        a_raw: g.buffer(ch * hv * 4)?,
+        b_raw: g.buffer(ch * mh * hv * 4)?,
+        conv_out: g.buffer(ch * cd * 4)?,
+        att: g.buffer(ch * hd * 4)?,
+        o: g.buffer(ch * E * 4)?,
+        ffn_up: g.buffer(ch * ff * 4)?,
+        ffn_act: g.buffer(ch * ff * 4)?,
+        logits: g.buffer(logit_rows * c.n_vocab.to_u64() * 4)?,
+        argmax: g.buffer(32u64)?,
+        tokens: g.buffer(ch * 4)?,
+        positions: g.buffer(ch * 4)?,
+        row_base: g.buffer(ch * 4)?,
+        eog: [],
+        spec_slots: spec_slots,
+        conv_st_bytes: conv_st_bytes,
+        gdp_st_bytes: gdp_st_bytes,
+        t3_pin_bytes: t3_pin_bytes,
+        t3_pin_snap_k: t3_pin_snap_k,
+        t3_pin_snap_v: t3_pin_snap_v,
+        snap_active: false,
+        step_cb: .None,
+        persist_tried: false,
+    }
+}
+
+pub fn Dory2Graph.open(g: Gpu, move m: Dory2Model, max_ctx: u32, n_loops: u32, last_loop: bool, kv_quant: u32, kv_box_prune: bool) -> Dory2Graph needs { GpuSys } fails { GpuError } {
+    Dory2Graph.open_shared(g, m.buf, m.meta, max_ctx, n_loops, last_loop, kv_quant, kv_box_prune, 0u32)?
+}
+
+pub fn Dory2Graph.set_eog(mut gr: Dory2Graph, eog: [u32]) {
+    let v: Vec<u32> = []
+    for id in eog { v.push(id) }
+    gr.eog = v
+}
+
+pub fn Dory2Graph.mm_enc(gr: Dory2Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32) needs { GpuSys } fails { GpuError } {
+    if n == 1u32 { gr.mm.enc(e, gr.w, t, d2_at(x, 0), d2_at(y, 0), 1u32)? }
+    else if n <= 8u32 { gr.mm_r8.enc(e, gr.w, t, d2_at(x, 0), d2_at(y, 0), 8u32)? }
+    else if n <= 16u32 { gr.mm_r16.enc(e, gr.w, t, d2_at(x, 0), d2_at(y, 0), 16u32)? }
+    else { gr.mm_pre.enc(e, gr.w, t, d2_at(x, 0), d2_at(y, 0), n)? }
+}
+
+pub fn Dory2Graph.enc_adaln(gr: Dory2Graph, e: Enc, x: Buf, w_norm: TensorRef, sc_off: u64, be_off: u64, out: Buf, ex: Buf, ew_off: u64, n: u32, flags: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(gr.p_adaln)?
+    e.buf(0, x, 0)?
+    e.buf(1, gr.w, w_norm.off)?
+    e.buf(2, gr.cond_buf, sc_off)?
+    e.buf(3, gr.cond_buf, be_off)?
+    e.buf(4, out, 0)?
+    e.buf(5, ex, 0)?
+    e.buf(6, gr.cond_buf, ew_off)?
+    e.params(7, [n, gr.config.n_embd, gr.config.norm_eps.to_bits(), flags])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+pub fn Dory2Graph.enc_elem(gr: Dory2Graph, e: Enc, mode: u32, a: At, b: At, c: At, d: At, ev: At, out: At, n: u32, dim: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(gr.p_elem)?
+    e.buf(0, a.buf, a.off)?
+    e.buf(1, b.buf, b.off)?
+    e.buf(2, c.buf, c.off)?
+    e.buf(3, d.buf, d.off)?
+    e.buf(4, ev.buf, ev.off)?
+    e.buf(5, out.buf, out.off)?
+    e.params(6, [mode, n, dim, 0u32])?
+    e.dispatch([(n * dim + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+priv fn Dory2Graph.enc_layer(gr: Dory2Graph, enc: Enc, il: u32, p: u32, cur_buf: Buf, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let mt = gr.mt
+    let ly = gr.phys_layers[p.to_u64()]
+    let co = gr.cond_offs[il.to_u64()]
+    let d = c.head_dim.to_u64()
+    let gd = c.kv_heads.to_u64() * d
+    let kv_layer_bytes = gr.max_ctx.to_u64() * gd * 2u64
+    let kd = mt.ssm_n_group * mt.ssm_d_state
+    let vd = mt.ssm_d_inner
+    let mh = mt.ssm_n_householder
+    let cd = mh * vd + (mh + 1u32) * kd
+    let z_at = d2_at(gr.cond_buf, gr.zero_off)
+
+    if ly.conditioned {
+        gr.enc_adaln(enc, cur_buf, ly.attn_norm, co.gamma, co.beta, gr.xn, cur_buf, gr.zero_off, n, 1u32)?
+        enc.barrier()?
+        if mt.adapter_rank > 0 {
+            gr.mm_enc(enc, ly.adapter_down, gr.xn, gr.ad_h, n)?
+            enc.barrier()?
+            gr.enc_elem(enc, 1u32, d2_at(gr.ad_h, 0), d2_at(gr.cond_buf, co.adapter_gate), z_at, z_at, z_at, d2_at(gr.ad_h, 0), n, mt.adapter_rank)?
+            enc.barrier()?
+            gr.mm_enc(enc, ly.adapter_up, gr.ad_h, gr.tmp, n)?
+            enc.barrier()?
+            gr.ops.enc_add(enc, d2_at(gr.xn, 0), d2_at(gr.tmp, 0), d2_at(gr.xn, 0), n * c.n_embd)?
+            enc.barrier()?
+        }
+    } else {
+        gr.enc_adaln(enc, cur_buf, ly.attn_norm, gr.zero_off, gr.zero_off, gr.xn, cur_buf, gr.zero_off, n, 0u32)?
+        enc.barrier()?
+    }
+
+    if ly.kind == DORY2_MLP {
+        gr.mm_enc(enc, ly.ffn_up, gr.xn, gr.ffn_up, n)?
+        enc.barrier()?
+        gr.enc_elem(enc, 0u32, d2_at(gr.ffn_up, 0), z_at, z_at, z_at, z_at, d2_at(gr.ffn_act, 0), n, c.n_ff)?
+        enc.barrier()?
+        gr.mm_enc(enc, ly.ffn_down, gr.ffn_act, gr.o, n)?
+        enc.barrier()?
+    } else if ly.kind == DORY2_ATTN {
+        gr.mm_enc(enc, ly.attn_q, gr.xn, gr.q, n)?
+        gr.mm_enc(enc, ly.attn_k, gr.xn, gr.k, n)?
+        gr.mm_enc(enc, ly.attn_v, gr.xn, gr.v, n)?
+        enc.barrier()?
+        let slot = gr.kv_slot_map[il.to_u64()].to_u64()
+        let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
+        if gr.kv_quant == DORY2_KV_FP16 {
+            let cache_off = slot * kv_layer_bytes
+            enc.pipe(gr.p_kv_store)?
+            enc.buf(0, gr.k, 0)?
+            enc.buf(1, gr.v, 0)?
+            enc.buf(2, gr.kv_k, cache_off)?
+            enc.buf(3, gr.kv_v, cache_off)?
+            enc.buf(4, gr.row_base, 0)?
+            enc.params(5, [n, c.kv_heads, c.head_dim, gr.max_ctx * c.head_dim])?
+            enc.dispatch([(c.kv_heads * (c.head_dim / 2u32) + 63u32) / 64u32, n, 1u32], [64u32, 1u32, 1u32])?
+            enc.barrier()?
+            if n >= 4u32 && c.head_dim == 128u32 {
+                enc.pipe(gr.p_attn_q4)?
+                enc.buf(0, gr.q, 0)?
+                enc.buf(1, gr.kv_k, cache_off)?
+                enc.buf(2, gr.kv_v, cache_off)?
+                enc.buf(3, gr.att, 0)?
+                enc.params(4, [n, c.heads, c.kv_heads, c.head_dim, gr.max_ctx, pos0, 0u32, scale.to_bits()])?
+                enc.dispatch([((n + 3u32) / 4u32) * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            } else {
+                enc.pipe(gr.p_attn)?
+                enc.buf(0, gr.q, 0)?
+                enc.buf(1, gr.kv_k, cache_off)?
+                enc.buf(2, gr.kv_v, cache_off)?
+                enc.buf(3, gr.att, 0)?
+                enc.buf(5, gr.positions, 0)?
+                enc.params(4, [n, c.heads, c.kv_heads, c.head_dim, gr.max_ctx, pos0, 0u32, scale.to_bits()])?
+                enc.dispatch([n * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            }
+        } else if gr.kv_quant == DORY2_KV_Q8 {
+            let q8_layer_bytes = c.kv_heads.to_u64() * gr.max_ctx.to_u64() * 33u64 * 4u64
+            let cache_off = slot * q8_layer_bytes
+            enc.pipe(gr.p_kv_store_q8)?
+            enc.buf(0, gr.k, 0)?
+            enc.buf(1, gr.v, 0)?
+            enc.buf(2, gr.kv_k, cache_off)?
+            enc.buf(3, gr.kv_v, cache_off)?
+            enc.buf(4, gr.positions, 0)?
+            enc.params(5, [n, c.kv_heads, c.head_dim, gr.max_ctx])?
+            enc.dispatch([c.kv_heads, n, 1u32], [128u32, 1u32, 1u32])?
+            enc.barrier()?
+            enc.pipe(gr.p_attn_q8)?
+            enc.buf(0, gr.q, 0)?
+            enc.buf(1, gr.kv_k, cache_off)?
+            enc.buf(2, gr.kv_v, cache_off)?
+            enc.buf(3, gr.att, 0)?
+            enc.buf(4, gr.positions, 0)?
+            enc.params(5, [n, c.heads, c.kv_heads, c.head_dim, gr.max_ctx, scale.to_bits()])?
+            enc.dispatch([n * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        } else {
+            let g_u = c.kv_heads.to_u64()
+            let mctx = gr.max_ctx.to_u64()
+            let nb_u = gr.n_blocks.to_u64()
+            let ko = slot * g_u * mctx * 17u64 * 4u64
+            let vo = slot * g_u * mctx * 13u64 * 4u64
+            let po = slot * g_u * DORY2_T3_PIN_CAP * 128u64 * 2u64
+            let bo = slot * g_u * nb_u * 256u64 * 2u64
+            let flags: u32 = if gr.kv_box_prune { 1u32 } else { 0u32 }
+            enc.pipe(gr.p_kv_store_t3)?
+            enc.buf(0, gr.k, 0)?
+            enc.buf(1, gr.v, 0)?
+            enc.buf(2, gr.t3_k, ko)?
+            enc.buf(3, gr.t3_v, vo)?
+            enc.buf(4, gr.t3_pin_k, po)?
+            enc.buf(5, gr.t3_pin_v, po)?
+            enc.buf(6, gr.t3_box_k, bo)?
+            enc.buf(7, gr.positions, 0)?
+            enc.params(8, [n, c.kv_heads, gr.max_ctx, gr.n_blocks])?
+            enc.dispatch([c.kv_heads, 1u32, 1u32], [128u32, 1u32, 1u32])?
+            enc.barrier()?
+            if n >= 2u32 && (c.heads / c.kv_heads) <= 4u32 {
+                enc.pipe(gr.p_attn_t3_pre)?
+                enc.buf(0, gr.q, 0)?
+                enc.buf(1, gr.t3_k, ko)?
+                enc.buf(2, gr.t3_v, vo)?
+                enc.buf(3, gr.t3_pin_k, po)?
+                enc.buf(4, gr.t3_pin_v, po)?
+                enc.buf(5, gr.t3_box_k, bo)?
+                enc.buf(6, gr.att, 0)?
+                enc.buf(7, gr.positions, 0)?
+                enc.params(8, [n, c.heads, c.kv_heads, gr.max_ctx, gr.n_blocks, scale.to_bits(), flags])?
+                enc.dispatch([(n + 7u32) / 8u32, c.kv_heads, 1u32], [256u32, 1u32, 1u32])?
+            } else {
+                enc.pipe(gr.p_attn_t3)?
+                enc.buf(0, gr.q, 0)?
+                enc.buf(1, gr.t3_k, ko)?
+                enc.buf(2, gr.t3_v, vo)?
+                enc.buf(3, gr.t3_pin_k, po)?
+                enc.buf(4, gr.t3_pin_v, po)?
+                enc.buf(5, gr.t3_box_k, bo)?
+                enc.buf(6, gr.att, 0)?
+                enc.buf(7, gr.positions, 0)?
+                enc.params(8, [n, c.heads, c.kv_heads, gr.max_ctx, gr.n_blocks, scale.to_bits(), flags])?
+                enc.dispatch([n * c.heads, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            }
+        }
+        enc.barrier()?
+        gr.mm_enc(enc, ly.attn_output, gr.att, gr.o, n)?
+        enc.barrier()?
+    } else {
+        // Gated DeltaProduct (GDP)
+        gr.mm_enc(enc, ly.attn_q, gr.xn, gr.q, n)?
+        gr.mm_enc(enc, ly.attn_k, gr.xn, gr.k, n)?
+        gr.mm_enc(enc, ly.attn_v, gr.xn, gr.v, n)?
+        gr.mm_enc(enc, ly.attn_gate, gr.xn, gr.z, n)?
+        gr.mm_enc(enc, ly.ssm_alpha, gr.xn, gr.a_raw, n)?
+        gr.mm_enc(enc, ly.ssm_beta, gr.xn, gr.b_raw, n)?
+        enc.barrier()?
+        let gs = gr.gdp_slot_map[il.to_u64()].to_u64()
+        let conv_st_off = gs * cd.to_u64() * 3u64 * 4u64
+        let gdp_st_off = gs * mt.ssm_d_state.to_u64() * vd.to_u64() * 4u64
+        enc.pipe(gr.p_conv)?
+        enc.buf(0, gr.v, 0)?
+        enc.buf(1, gr.k, 0)?
+        enc.buf(2, gr.q, 0)?
+        enc.buf(3, gr.w, ly.ssm_conv1d.off)?
+        enc.buf(4, gr.gdp_conv_st, conv_st_off)?
+        enc.buf(5, gr.conv_out, 0)?
+        let conv_snap: u32 = if gr.snap_active { gr.gdp_layers << 16u32 } else { 0u32 }
+        enc.params(6, [n, (mh * vd) | conv_snap, mh * kd, kd])?
+        enc.dispatch([(cd + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        enc.barrier()?
+        let sv = vd / mt.ssm_dt_rank
+        enc.pipe(gr.p_recur)?
+        enc.buf(0, gr.conv_out, 0)?
+        enc.buf(1, gr.a_raw, 0)?
+        enc.buf(2, gr.b_raw, 0)?
+        enc.buf(3, gr.z, 0)?
+        enc.buf(4, gr.w, ly.ssm_a.off)?
+        enc.buf(5, gr.w, ly.ssm_dt.off)?
+        enc.buf(6, gr.gdp_st, gdp_st_off)?
+        enc.buf(7, gr.att, 0)?
+        let recur_snap: u32 = if gr.snap_active { gr.gdp_layers << 16u32 } else { 0u32 }
+        enc.params(8, [n, mt.ssm_d_state, sv, mt.ssm_n_group, mt.ssm_dt_rank, mh | recur_snap])?
+        enc.dispatch([mt.ssm_dt_rank, 1u32, 1u32], [128u32, 1u32, 1u32])?
+        enc.barrier()?
+        enc.pipe(gr.p_gnorm)?
+        enc.buf(0, gr.att, 0)?
+        enc.buf(1, gr.w, ly.ssm_norm.off)?
+        enc.buf(2, gr.tmp, 0)?
+        enc.params(3, [n, mt.ssm_n_group, vd / mt.ssm_n_group, c.norm_eps.to_bits()])?
+        enc.dispatch([n * mt.ssm_n_group, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        enc.barrier()?
+        gr.mm_enc(enc, ly.ssm_out, gr.tmp, gr.o, n)?
+        enc.barrier()?
+    }
+
+    if ly.conditioned {
+        gr.enc_elem(enc, 2u32, d2_at(cur_buf, 0), d2_at(gr.o, 0), d2_at(gr.cond_buf, co.gate), z_at, z_at, d2_at(cur_buf, 0), n, c.n_embd)?
+    } else {
+        gr.ops.enc_add(enc, d2_at(cur_buf, 0), d2_at(gr.o, 0), d2_at(cur_buf, 0), n * c.n_embd)?
+    }
+    enc.barrier()?
+}
+
+priv fn Dory2Graph.enc_input(gr: Dory2Graph, enc: Enc, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let mt = gr.mt
+    let z_at = d2_at(gr.cond_buf, gr.zero_off)
+    gr.ops.enc_embed(enc, gr.w, mt.token_embd, d2_at(gr.tokens, 0), d2_at(gr.x, 0), n)?
+    enc.barrier()?
+    for i in 0u32..mt.n_input {
+        gr.enc_layer(enc, i, i, gr.x, n, pos0)?
+    }
+    gr.enc_elem(enc, 3u32, d2_at(gr.x, 0), z_at, z_at, z_at, z_at, d2_at(gr.input_h, 0), n, c.n_embd)?
+    gr.enc_elem(enc, 3u32, d2_at(gr.x, 0), z_at, z_at, z_at, z_at, d2_at(gr.state, 0), n, c.n_embd)?
+    enc.barrier()?
+}
+
+priv fn Dory2Graph.enc_loop(gr: Dory2Graph, enc: Enc, k: u32, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let mt = gr.mt
+    let z_at = d2_at(gr.cond_buf, gr.zero_off)
+    let so = gr.seam_offs[k.to_u64()]
+    gr.ops.enc_add(enc, d2_at(gr.state, 0), d2_at(gr.input_h, 0), d2_at(gr.loop_in, 0), n * c.n_embd)?
+    enc.barrier()?
+    if k > 0u32 {
+        let flags = if mt.input_mixing { 3u32 } else { 1u32 }
+        gr.enc_adaln(enc, gr.loop_in, mt.entry_norm, so.entry_gamma, so.entry_beta, gr.x, gr.input_h, so.input_mix, n, flags)?
+    } else {
+        gr.enc_elem(enc, 3u32, d2_at(gr.loop_in, 0), z_at, z_at, z_at, z_at, d2_at(gr.x, 0), n, c.n_embd)?
+    }
+    enc.barrier()?
+    let il = mt.n_input + k * mt.n_recurrent
+    for i in 0u32..mt.n_recurrent {
+        gr.enc_layer(enc, il + i, mt.n_input + i, gr.x, n, pos0)?
+    }
+    gr.mm_enc(enc, mt.state_update.weight, gr.loop_in, gr.su_out, n)?
+    enc.barrier()?
+    let su_bias = d2_at(gr.w, mt.state_update.bias.off)
+    gr.enc_elem(enc, 3u32, d2_at(gr.su_out, 0), su_bias, z_at, z_at, z_at, d2_at(gr.su_out, 0), n, c.n_embd)?
+    enc.barrier()?
+    gr.enc_elem(enc, 4u32, d2_at(gr.state, 0), d2_at(gr.x, 0), d2_at(gr.su_out, 0), d2_at(gr.cond_buf, gr.alpha_off), d2_at(gr.cond_buf, so.exit_gate), d2_at(gr.tmp, 0), n, c.n_embd)?
+    enc.barrier()?
+    gr.enc_elem(enc, 3u32, d2_at(gr.tmp, 0), z_at, z_at, z_at, z_at, d2_at(gr.state, 0), n, c.n_embd)?
+    enc.barrier()?
+}
+
+priv fn Dory2Graph.enc_output(gr: Dory2Graph, enc: Enc, n: u32, pos0: u32, head: bool) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let mt = gr.mt
+    let z_at = d2_at(gr.cond_buf, gr.zero_off)
+    gr.enc_elem(enc, 3u32, d2_at(gr.state, 0), z_at, z_at, z_at, z_at, d2_at(gr.x, 0), n, c.n_embd)?
+    enc.barrier()?
+    let il = mt.n_input + gr.n_loops * mt.n_recurrent
+    for i in 0u32..mt.n_output {
+        gr.enc_layer(enc, il + i, mt.n_input + mt.n_recurrent + i, gr.x, n, pos0)?
+    }
+    if head {
+        if n > 8u32 || (n > 1u32 && gr.spec_slots == 0u32) { fail GpuError { message: "Dory2 head expects n=1 (or n<=8 with spec_slots)" } }
+        gr.enc_adaln(enc, gr.x, mt.output_norm, gr.zero_off, gr.zero_off, gr.xn, gr.x, gr.zero_off, n, 0u32)?
+        enc.barrier()?
+        gr.mm_enc(enc, mt.output, gr.xn, gr.logits, n)?
+        enc.barrier()?
+        gr.ops.enc_argmax(enc, d2_at(gr.logits, 0), d2_at(gr.argmax, 0), n, c.n_vocab)?
+        enc.barrier()?
+    }
+}
+
+priv fn Dory2Graph.enc_forward(gr: Dory2Graph, enc: Enc, n: u32, pos0: u32, head: bool) needs { GpuSys } fails { GpuError } {
+    gr.enc_input(enc, n, pos0)?
+    for k in 0u32..gr.n_loops {
+        gr.enc_loop(enc, k, n, pos0)?
+    }
+    gr.enc_output(enc, n, pos0, head)?
+}
+
+priv fn Dory2Graph.write_inputs(gr: Dory2Graph, tokens: [u32], pos0: u32) needs { GpuSys } fails { GpuError } {
+    let n = tokens.len()
+    let d = gr.config.head_dim.to_u64()
+    let tb: Vec<u8> = []
+    let pb: Vec<u8> = []
+    let rb: Vec<u8> = []
+    for i in 0u64..n {
+        if tokens[i] >= gr.config.n_vocab { fail GpuError { message: "token ${tokens[i]} outside vocab" } }
+        tb.push_u32_le(tokens[i])
+        let p = (pos0.to_u64() + i).to_u32()
+        pb.push_u32_le(p)
+        rb.push_u32_le((p.to_u64() * d).to_u32())
+    }
+    gr.tokens.write(0, tb)?
+    gr.positions.write(0, pb)?
+    gr.row_base.write(0, rb)?
+}
+
+pub fn Dory2Graph.prefill(mut gr: Dory2Graph, tokens: [u32]) needs { GpuSys } fails { GpuError } {
+    let total = tokens.len()
+    if total == 0 { return }
+    if gr.pos.to_u64() + total > gr.max_ctx.to_u64() { fail GpuError { message: "prefill exceeds max_ctx" } }
+    let i: u64 = 0
+    while i < total {
+        // Watchdog-safe adaptive chunking (t3_pre now gives 24x prefill KV reuse)
+        let max_ch: u64 = if gr.pos < 32768u32 { DORY2_CHUNK.to_u64() }
+            else { 64u64 }
+        let take = std.num.min(max_ch, total - i)
+        gr.write_inputs(tokens[i..i + take], gr.pos)?
+        let nu = take.to_u32()
+        // Split prefill submits per macro-stage to stay well below drm_aurora watchdog timeout at k=4 long ctx.
+        let ei = gr.g.begin()?
+        gr.enc_input(ei, nu, gr.pos)?
+        ei.submit()?
+        let _ = ei.wait()?
+        for k in 0u32..gr.n_loops {
+            let ek = gr.g.begin()?
+            gr.enc_loop(ek, k, nu, gr.pos)?
+            ek.submit()?
+            let _ = ek.wait()?
+        }
+        let eo = gr.g.begin()?
+        gr.enc_output(eo, nu, gr.pos, false)?
+        eo.submit()?
+        let _ = eo.wait()?
+        gr.pos += nu
+        i += take
+    }
+}
+
+pub fn Dory2Graph.release(mut gr: Dory2Graph) needs { GpuSys } {
+    if gr.step_cb is .Some(cb) {
+        try { cb.drop_template()? } catch { GpuError { .. } => () }
+        gr.step_cb = .None
+    }
+}
+
+pub fn Dory2Graph.set_persist(mut gr: Dory2Graph, on: bool) {
+    gr.persist_tried = !on
+}
+
+pub fn Dory2Graph.step(mut gr: Dory2Graph, token: u32, pos: u32) needs { GpuSys } fails { GpuError } {
+    if pos >= gr.max_ctx { fail GpuError { message: "position $pos exceeds max_ctx" } }
+    gr.write_inputs([token], pos)?
+    if !gr.snap_active {
+        if gr.step_cb is .Some(cb) {
+            cb.replay()?
+            let _ = cb.wait_keep()?
+            gr.pos = pos + 1u32
+            return
+        }
+        if !gr.persist_tried {
+            gr.persist_tried = true
+            let p_res: Option<Enc> = try {
+                let cb = gr.g.begin_persist()?
+                gr.enc_forward(cb, 1u32, 0u32, true)?
+                cb.end_record()?
+                Option.Some(cb)
+            } catch { GpuError { .. } => Option.None }
+            if p_res is .Some(cb) {
+                gr.step_cb = .Some(cb)
+                cb.replay()?
+                let _ = cb.wait_keep()?
+                gr.pos = pos + 1u32
+                return
+            }
+        }
+    }
+    let enc = gr.g.begin()?
+    gr.enc_forward(enc, 1u32, pos, true)?
+    enc.submit()?
+    let _ = enc.wait()?
+    gr.pos = pos + 1u32
+}
+
+pub fn Dory2Graph.save_gdp_snap(gr: Dory2Graph, slot: u32) needs { GpuSys } fails { GpuError } {
+    let off_c = (1u64 + slot.to_u64()) * gr.conv_st_bytes
+    let off_g = (1u64 + slot.to_u64()) * gr.gdp_st_bytes
+    gr.gdp_conv_st.copy_from(off_c, gr.gdp_conv_st, 0, gr.conv_st_bytes)?
+    gr.gdp_st.copy_from(off_g, gr.gdp_st, 0, gr.gdp_st_bytes)?
+}
+
+pub fn Dory2Graph.restore_gdp_snap(gr: Dory2Graph, slot: u32) needs { GpuSys } fails { GpuError } {
+    let off_c = (1u64 + slot.to_u64()) * gr.conv_st_bytes
+    let off_g = (1u64 + slot.to_u64()) * gr.gdp_st_bytes
+    gr.gdp_conv_st.copy_from(0, gr.gdp_conv_st, off_c, gr.conv_st_bytes)?
+    gr.gdp_st.copy_from(0, gr.gdp_st, off_g, gr.gdp_st_bytes)?
+}
+
+pub fn Dory2Graph.save_pin_snap(gr: Dory2Graph) needs { GpuSys } fails { GpuError } {
+    if gr.kv_quant == DORY2_KV_T3 && gr.spec_slots > 0u32 {
+        gr.t3_pin_snap_k.copy_from(0, gr.t3_pin_k, 0, gr.t3_pin_bytes)?
+        gr.t3_pin_snap_v.copy_from(0, gr.t3_pin_v, 0, gr.t3_pin_bytes)?
+    }
+}
+
+pub fn Dory2Graph.restore_pin_snap(gr: Dory2Graph) needs { GpuSys } fails { GpuError } {
+    if gr.kv_quant == DORY2_KV_T3 && gr.spec_slots > 0u32 {
+        gr.t3_pin_k.copy_from(0, gr.t3_pin_snap_k, 0, gr.t3_pin_bytes)?
+        gr.t3_pin_v.copy_from(0, gr.t3_pin_snap_v, 0, gr.t3_pin_bytes)?
+    }
+}
+
+/// Batched target verification pass for B tokens (1 <= B <= 8) starting at pos0.
+/// Writes per-token GDP+conv snapshots into slots 0..B-1 and returns argmax tokens [T_0..T_{B-1}].
+pub fn Dory2Graph.step_verify(mut gr: Dory2Graph, tokens: [u32], pos0: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let b_len = tokens.len()
+    if b_len == 0 || b_len > 8 || gr.spec_slots < b_len.to_u32() {
+        fail GpuError { message: "step_verify expects 1..8 tokens with spec_slots allocated" }
+    }
+    if pos0.to_u64() + b_len > gr.max_ctx.to_u64() { fail GpuError { message: "step_verify exceeds max_ctx" } }
+    gr.write_inputs(tokens, pos0)?
+    let prev_snap = gr.snap_active
+    gr.snap_active = true
+    let enc = gr.g.begin()?
+    gr.enc_forward(enc, b_len.to_u32(), pos0, true)?
+    enc.submit()?
+    let _ = enc.wait()?
+    gr.snap_active = prev_snap
+    gr.pos = pos0 + b_len.to_u32()
+    let ab: Vec<u8> = Vec.filled(b_len * 4u64, 0u8)
+    gr.argmax.read(0, mut ab)?
+    let out: Vec<u32> = []
+    for i in 0u64..b_len { out.push(std.bytes.load_u32_le(ab, 4 * i)) }
+    out
+}
+
+pub fn Dory2Graph.last_token(gr: Dory2Graph) -> u32 needs { GpuSys } fails { GpuError } {
+    let b: Vec<u8> = Vec.filled(4u64, 0u8)
+    gr.argmax.read(0, mut b)?
+    std.bytes.load_u32_le(b, 0)
+}
+
+pub fn Dory2Graph.logits(gr: Dory2Graph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let nv = gr.config.n_vocab.to_u64()
+    let b: Vec<u8> = Vec.filled(nv * 4u64, 0u8)
+    gr.logits.read(0, mut b)?
+    let out: Vec<f32> = []
+    for i in 0u64..nv { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, 4 * i))) }
+    out
+}
+
+priv fn d2_append_buf(mut out: Vec<u8>, b: Buf, off: u64, len: u64) needs { GpuSys } fails { GpuError } {
+    if len == 0 { return }
+    let tmp: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(off, mut tmp)?
+    for x in tmp { out.push(x) }
+}
+
+priv fn d2_write_from(b: Buf, off: u64, payload: [u8], pos: u64, len: u64) -> u64 needs { GpuSys } fails { GpuError } {
+    if pos + len > payload.len() { fail GpuError { message: "Dory2 checkpoint truncated" } }
+    if len > 0 { b.write(off, payload[pos..pos + len].clone())? }
+    pos + len
+}
+
+pub fn Dory2Graph.export_state(gr: Dory2Graph) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let mt = gr.mt
+    let kd = mt.ssm_n_group.to_u64() * mt.ssm_d_state.to_u64()
+    let vd = mt.ssm_d_inner.to_u64()
+    let mh = mt.ssm_n_householder.to_u64()
+    let cd = mh * vd + (mh + 1u64) * kd
+    let conv_st_bytes = gr.gdp_layers.to_u64() * cd * 3u64 * 4u64
+    let gdp_st_bytes = gr.gdp_layers.to_u64() * mt.ssm_d_state.to_u64() * vd * 4u64
+    let out: Vec<u8> = []
+    out.push_u32_le(gr.pos)
+    out.push_u32_le(gr.n_loops)
+    out.push_u32_le(if gr.last_loop { 1u32 } else { 0u32 })
+    out.push_u32_le(gr.kv_quant)
+    out.push_u32_le(gr.kv_layers)
+    out.push_u32_le(gr.gdp_layers)
+    d2_append_buf(mut out, gr.gdp_conv_st, 0, conv_st_bytes)?
+    d2_append_buf(mut out, gr.gdp_st, 0, gdp_st_bytes)?
+    let p_u = gr.pos.to_u64()
+    let g_u = c.kv_heads.to_u64()
+    let mctx = gr.max_ctx.to_u64()
+    let gd = g_u * c.head_dim.to_u64()
+    if gr.kv_quant == DORY2_KV_FP16 {
+        let layer_bytes = mctx * gd * 2u64
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                d2_append_buf(mut out, gr.kv_k, so + g * mctx * c.head_dim.to_u64() * 2u64, p_u * c.head_dim.to_u64() * 2u64)?
+            }
+        }
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                d2_append_buf(mut out, gr.kv_v, so + g * mctx * c.head_dim.to_u64() * 2u64, p_u * c.head_dim.to_u64() * 2u64)?
+            }
+        }
+    } else if gr.kv_quant == DORY2_KV_Q8 {
+        let layer_bytes = g_u * mctx * 33u64 * 4u64
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                d2_append_buf(mut out, gr.kv_k, so + g * mctx * 33u64 * 4u64, p_u * 33u64 * 4u64)?
+            }
+        }
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                d2_append_buf(mut out, gr.kv_v, so + g * mctx * 33u64 * 4u64, p_u * 33u64 * 4u64)?
+            }
+        }
+    } else {
+        let nb_u = gr.n_blocks.to_u64()
+        let act_blk: u64 = if gr.n_blocks > 0u32 { (p_u + 31u64) / 32u64 } else { 0u64 }
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let ko = s * g_u * mctx * 17u64 * 4u64
+            let vo = s * g_u * mctx * 13u64 * 4u64
+            let po = s * g_u * DORY2_T3_PIN_CAP * 128u64 * 2u64
+            let bo = s * g_u * nb_u * 256u64 * 2u64
+            for g in 0u64..g_u {
+                d2_append_buf(mut out, gr.t3_k, ko + g * mctx * 17u64 * 4u64, p_u * 17u64 * 4u64)?
+                d2_append_buf(mut out, gr.t3_v, vo + g * mctx * 13u64 * 4u64, p_u * 13u64 * 4u64)?
+                d2_append_buf(mut out, gr.t3_pin_k, po + g * DORY2_T3_PIN_CAP * 128u64 * 2u64, DORY2_T3_PIN_CAP * 128u64 * 2u64)?
+                d2_append_buf(mut out, gr.t3_pin_v, po + g * DORY2_T3_PIN_CAP * 128u64 * 2u64, DORY2_T3_PIN_CAP * 128u64 * 2u64)?
+                if act_blk > 0u64 {
+                    d2_append_buf(mut out, gr.t3_box_k, bo + g * nb_u * 256u64 * 2u64, act_blk * 256u64 * 2u64)?
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Dory2Graph.import_state(mut gr: Dory2Graph, payload: [u8]) needs { GpuSys } fails { GpuError } {
+    if payload.len() < 24 { fail GpuError { message: "Dory2 checkpoint header too short" } }
+    let pos = std.bytes.load_u32_le(payload, 0)
+    let loops = std.bytes.load_u32_le(payload, 4)
+    let last_i = std.bytes.load_u32_le(payload, 8)
+    let kvq = std.bytes.load_u32_le(payload, 12)
+    let kvl = std.bytes.load_u32_le(payload, 16)
+    let gdpl = std.bytes.load_u32_le(payload, 20)
+    if pos > gr.max_ctx || loops != gr.n_loops || (last_i != 0u32) != gr.last_loop || kvq != gr.kv_quant || kvl != gr.kv_layers || gdpl != gr.gdp_layers {
+        fail GpuError { message: "Dory2 checkpoint config mismatch" }
+    }
+    let c = gr.config
+    let mt = gr.mt
+    let kd = mt.ssm_n_group.to_u64() * mt.ssm_d_state.to_u64()
+    let vd = mt.ssm_d_inner.to_u64()
+    let mh = mt.ssm_n_householder.to_u64()
+    let cd = mh * vd + (mh + 1u64) * kd
+    let conv_st_bytes = gr.gdp_layers.to_u64() * cd * 3u64 * 4u64
+    let gdp_st_bytes = gr.gdp_layers.to_u64() * mt.ssm_d_state.to_u64() * vd * 4u64
+    let cur: u64 = 24
+    cur = d2_write_from(gr.gdp_conv_st, 0, payload, cur, conv_st_bytes)?
+    cur = d2_write_from(gr.gdp_st, 0, payload, cur, gdp_st_bytes)?
+    let p_u = pos.to_u64()
+    let g_u = c.kv_heads.to_u64()
+    let mctx = gr.max_ctx.to_u64()
+    let gd = g_u * c.head_dim.to_u64()
+    if gr.kv_quant == DORY2_KV_FP16 {
+        let layer_bytes = mctx * gd * 2u64
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                cur = d2_write_from(gr.kv_k, so + g * mctx * c.head_dim.to_u64() * 2u64, payload, cur, p_u * c.head_dim.to_u64() * 2u64)?
+            }
+        }
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                cur = d2_write_from(gr.kv_v, so + g * mctx * c.head_dim.to_u64() * 2u64, payload, cur, p_u * c.head_dim.to_u64() * 2u64)?
+            }
+        }
+    } else if gr.kv_quant == DORY2_KV_Q8 {
+        let layer_bytes = g_u * mctx * 33u64 * 4u64
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                cur = d2_write_from(gr.kv_k, so + g * mctx * 33u64 * 4u64, payload, cur, p_u * 33u64 * 4u64)?
+            }
+        }
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let so = s * layer_bytes
+            for g in 0u64..g_u {
+                cur = d2_write_from(gr.kv_v, so + g * mctx * 33u64 * 4u64, payload, cur, p_u * 33u64 * 4u64)?
+            }
+        }
+    } else {
+        let nb_u = gr.n_blocks.to_u64()
+        let act_blk: u64 = if gr.n_blocks > 0u32 { (p_u + 31u64) / 32u64 } else { 0u64 }
+        for s in 0u64..gr.kv_layers.to_u64() {
+            let ko = s * g_u * mctx * 17u64 * 4u64
+            let vo = s * g_u * mctx * 13u64 * 4u64
+            let po = s * g_u * DORY2_T3_PIN_CAP * 128u64 * 2u64
+            let bo = s * g_u * nb_u * 256u64 * 2u64
+            for g in 0u64..g_u {
+                cur = d2_write_from(gr.t3_k, ko + g * mctx * 17u64 * 4u64, payload, cur, p_u * 17u64 * 4u64)?
+                cur = d2_write_from(gr.t3_v, vo + g * mctx * 13u64 * 4u64, payload, cur, p_u * 13u64 * 4u64)?
+                cur = d2_write_from(gr.t3_pin_k, po + g * DORY2_T3_PIN_CAP * 128u64 * 2u64, payload, cur, DORY2_T3_PIN_CAP * 128u64 * 2u64)?
+                cur = d2_write_from(gr.t3_pin_v, po + g * DORY2_T3_PIN_CAP * 128u64 * 2u64, payload, cur, DORY2_T3_PIN_CAP * 128u64 * 2u64)?
+                if act_blk > 0u64 {
+                    cur = d2_write_from(gr.t3_box_k, bo + g * nb_u * 256u64 * 2u64, payload, cur, act_blk * 256u64 * 2u64)?
+                }
+            }
+        }
+    }
+    if cur != payload.len() { fail GpuError { message: "Dory2 checkpoint trailing bytes" } }
+    gr.pos = pos
+}
+
+priv fn d2_parse_kv_quant(s: str) -> u32 fails { GpuError } {
+    if s.is_empty() || s == "fp16" || s == "f16" { return DORY2_KV_FP16 }
+    if s == "q8_0" || s == "q8" { return DORY2_KV_Q8 }
+    if s == "turbo3" || s == "t3" { return DORY2_KV_T3 }
+    fail GpuError { message: "--kv-quant must be fp16, q8_0, or turbo3" }
+}
+
+priv fn d2_kv_quant_name(q: u32) -> str {
+    if q == DORY2_KV_Q8 { return "q8_0" }
+    if q == DORY2_KV_T3 { return "turbo3" }
+    "fp16"
+}
+
+priv fn d2_flag_u64(flag: str, v: str) -> u64 fails { GpuError } {
+    std.text.parse_u64(v) catch {
+        std.Overflow { .. } => fail GpuError { message: "$flag overflow: $v" }
+        std.Malformed { .. } => fail GpuError { message: "$flag expects an integer, got $v" }
+    }
+}
+
+priv fn d2_write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { GpuError } {
+    let f = std.sys.AtomicFile.create(path, 384u32) catch { std.sys.IoError { kind, .. } => fail GpuError { message: "cannot create $path: $kind" } }
+    let werr: Option<std.sys.IoError> = try {
+        f.write_all(data)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if werr is .Some(e) {
+        f.abort()
+        fail GpuError { message: "cannot write $path: ${e.kind}" }
+    }
+    try { f.commit()? } catch { std.sys.IoError { kind, .. } => fail GpuError { message: "cannot commit $path: $kind" } }
+}
+
+pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
+    let usage = "usage: bcpp dory2 MODEL (--prompt TEXT | --file FILE) -n N [--loops 1..4] [--kv-mode per-loop|last-loop] [--kv-quant fp16|q8_0|turbo3] [--kv-box-prune] [--spec-draft-loops N] [--spec-gamma 1..7] [--spec-adaptive] [--ctx N] [--cache-dir DIR] [--cache-limit BYTES] [--cache-reserve BYTES] [--dump-logits FILE] [--chat] [--system TEXT] [--no-think] [--ignore-eos] [--json]"
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let model_path = args[1].clone()
+    let prompt: str = ""
+    let file: str = ""
+    let have_prompt = false
+    let n: u32 = 32
+    let loops: u32 = 0
+    let kv_mode: str = ""
+    let kv_quant_s: str = "fp16"
+    let kv_box_prune = false
+    let spec_draft_loops: u32 = 0
+    let spec_gamma: u32 = 4
+    let spec_adaptive = false
+    let ctx: u32 = 4096
+    let cache_dir: str = ""
+    let cache_limit: u64 = 4_294_967_296u64
+    let cache_reserve: u64 = 1_073_741_824u64
+    let dump_logits: str = ""
+    let chat = false
+    let system: str = ""
+    let have_system = false
+    let no_think = false
+    let no_persist = false
+    let ignore_eos = false
+    let json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--chat" { chat = true }
+        else if f == "--no-think" { no_think = true }
+        else if f == "--ignore-eos" { ignore_eos = true }
+        else if f == "--json" { json = true }
+        else if f == "--kv-box-prune" { kv_box_prune = true }
+        else if f == "--spec-adaptive" { spec_adaptive = true }
+        else if f == "--no-persist" { no_persist = true }
+        else if i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if f == "--prompt" { prompt = v; have_prompt = true }
+            else if f == "--file" { file = v }
+            else if f == "-n" { n = flag_u32(f, v)? }
+            else if f == "--loops" { loops = flag_u32(f, v)? }
+            else if f == "--kv-mode" { kv_mode = v }
+            else if f == "--kv-quant" { kv_quant_s = v }
+            else if f == "--spec-draft-loops" { spec_draft_loops = flag_u32(f, v)? }
+            else if f == "--spec-gamma" { spec_gamma = flag_u32(f, v)? }
+            else if f == "--ctx" { ctx = flag_u32(f, v)? }
+            else if f == "--cache-dir" { cache_dir = v }
+            else if f == "--cache-limit" { cache_limit = d2_flag_u64(f, v)? }
+            else if f == "--cache-reserve" { cache_reserve = d2_flag_u64(f, v)? }
+            else if f == "--dump-logits" { dump_logits = v }
+            else if f == "--system" { system = v; have_system = true }
+            else { fail GpuError { message: "$usage (unknown flag $f)" } }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if spec_gamma == 0u32 || spec_gamma > 7u32 { fail GpuError { message: "--spec-gamma must be 1..7" } }
+    let kv_quant = d2_parse_kv_quant(kv_quant_s)?
+    let g = Gpu.open()?
+    let m = Dory2Model.open(g, model_path)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.meta.config.n_vocab)?
+    let use_loops = if loops == 0u32 { m.meta.default_loops } else { loops }
+    let use_last = if kv_mode == "last-loop" || kv_mode == "last_loop" { true }
+        else if kv_mode == "per-loop" || kv_mode == "per_loop" { false }
+        else if kv_mode.is_empty() { m.meta.default_last_loop }
+        else { fail GpuError { message: "--kv-mode must be per-loop or last-loop" } }
+    if spec_draft_loops > 0u32 && spec_draft_loops >= use_loops {
+        fail GpuError { message: "--spec-draft-loops must be < --loops ($use_loops)" }
+    }
+    let text = if have_prompt { prompt.clone() } else { read_file(file)? }
+    let ids: Vec<u32> = if chat {
+        let ptxt: str = ""
+        if have_system { ptxt.push("<|im_start|>system\n$system<|im_end|>\n") }
+        ptxt.push("<|im_start|>user\n$text<|im_end|>\n<|im_start|>assistant\n")
+        if no_think { ptxt.push("<think></think>") } else { ptxt.push("<think>\n") }
+        tok.encode(ptxt, false)
+    } else {
+        tok.encode(text, tok.add_bos)
+    }
+    if ids.len() == 0 { fail GpuError { message: "empty prompt" } }
+    let need_ctx = (ids.len() + n.to_u64() + 10u64).to_u32()
+    let use_ctx = if ctx < need_ctx { need_ctx } else { ctx }
+    let n_vocab = m.meta.config.n_vocab
+    let file_len = m.file_len
+    let head_digest = std.hash.blake3(m.head.view_of())
+    let model_id = dory2_model_id(head_digest, file_len)
+    let use_spec = spec_draft_loops > 0u32
+    let spec_slots: u32 = if use_spec { 8u32 } else { 0u32 }
+    let shared_w = m.buf
+    let meta = m.meta
+    let gr = Dory2Graph.open_shared(g, shared_w, meta, use_ctx, use_loops, use_last, kv_quant, kv_box_prune, spec_slots)?
+    gr.set_eog(tok.eog)
+    gr.set_persist(!no_persist)
+    let cache_status: str = "off"
+    let t0 = std.perf.now_ns()
+    if ids.len() > 1 {
+        let pref = ids[0..ids.len() - 1]
+        if !cache_dir.is_empty() {
+            let key_q = kv_quant | (if kv_box_prune { 256u32 } else { 0u32 })
+            let key = dory2_prefix_key(model_id, use_loops, use_last, key_q, pref)
+            let loaded = dory2_cache_load(cache_dir, key)
+            if loaded.hit {
+                let imp_err = try { gr.import_state(loaded.payload.view_of())?; "" } catch { GpuError { message } => message }
+                if imp_err.is_empty() {
+                    cache_status = "hit"
+                } else {
+                    dory2_cache_invalidate(cache_dir, key)
+                    gr.prefill(pref)?
+                    let pl = gr.export_state()?
+                    cache_status = dory2_cache_save(cache_dir, cache_limit, cache_reserve, key, pl.view_of())
+                }
+            } else {
+                gr.prefill(pref)?
+                let pl = gr.export_state()?
+                let sv = dory2_cache_save(cache_dir, cache_limit, cache_reserve, key, pl.view_of())
+                cache_status = if loaded.why == "miss" { sv } else { "${loaded.why}/$sv" }
+            }
+        } else {
+            gr.prefill(pref)?
+        }
+    }
+    let gen: Vec<u32> = []
+    let dec = Utf8Decoder.new()
+    let cur = ids[ids.len() - 1]
+    let pos = (ids.len() - 1).to_u32()
+    let dumped = false
+    let spec_rounds: u32 = 0
+    let spec_drafted: u32 = 0
+    let spec_accepted: u32 = 0
+    let t1: u64 = 0
+    if use_spec {
+        let draft_gr = Dory2Graph.open_shared(g, shared_w, meta.clone(), use_ctx, spec_draft_loops, use_last, kv_quant, kv_box_prune, spec_slots)?
+        draft_gr.set_eog(tok.eog)
+        if ids.len() > 1 { draft_gr.prefill(ids[0..ids.len() - 1])? }
+        t1 = std.perf.now_ns()
+        let cur_gamma = spec_gamma
+        let stop_gen = false
+        while gen.len() < n.to_u64() && !stop_gen {
+            let rem = n - gen.len().to_u32()
+            let g_take = if cur_gamma < rem { cur_gamma } else { rem }
+            // Save pin snapshot before verify in case pos < SINK_N
+            if kv_quant == DORY2_KV_T3 && pos < 4u32 {
+                gr.save_pin_snap()?
+                draft_gr.save_pin_snap()?
+            }
+            // Draft g_take tokens using draft_gr, saving draft GDP snapshots 0..g_take-1
+            let drafts: Vec<u32> = []
+            let dcur = cur
+            let dpos = pos
+            for di in 0u32..g_take {
+                draft_gr.step(dcur, dpos)?
+                draft_gr.save_gdp_snap(di)?
+                let dt = draft_gr.last_token()?
+                drafts.push(dt)
+                dcur = dt
+                dpos += 1
+            }
+            // Verify [cur, d_1..d_{g_take}] in one batched r8 target pass
+            let vtoks: Vec<u32> = [cur]
+            for dt in drafts { vtoks.push(dt) }
+            let ttoks = gr.step_verify(vtoks, pos)?
+            spec_rounds += 1
+            spec_drafted += g_take
+            // Find first mismatch j in 0..g_take-1
+            let accept_n: u32 = g_take
+            let mismatch = false
+            for j in 0u32..g_take {
+                if drafts[j.to_u64()] != ttoks[j.to_u64()] {
+                    accept_n = j
+                    mismatch = true
+                    break
+                }
+            }
+            spec_accepted += accept_n
+            // Emit accepted tokens + corrected/bonus token ttoks[accept_n]
+            let emit_n = accept_n + 1u32
+            for ei in 0u32..emit_n {
+                if gen.len() >= n.to_u64() { break }
+                let tk = ttoks[ei.to_u64()]
+                if !ignore_eos && tok.is_eog(tk) { stop_gen = true; break }
+                gen.push(tk)
+                if !json { out(dec.push(tok.token_bytes(tk)))? }
+            }
+            if stop_gen || gen.len() >= n.to_u64() { break }
+            let next_cur = ttoks[accept_n.to_u64()]
+            if mismatch {
+                gr.restore_gdp_snap(accept_n)?
+                draft_gr.restore_gdp_snap(accept_n)?
+                if kv_quant == DORY2_KV_T3 && pos < 4u32 {
+                    gr.restore_pin_snap()?
+                    draft_gr.restore_pin_snap()?
+                }
+                pos = pos + accept_n + 1u32
+                gr.pos = pos
+                draft_gr.pos = pos
+                cur = next_cur
+            } else {
+                // All g_take drafts matched! Advance draft_gr once on drafts[g_take - 1].
+                draft_gr.step(drafts[(g_take - 1u32).to_u64()], pos + g_take)?
+                pos = pos + g_take + 1u32
+                gr.pos = pos
+                draft_gr.pos = pos
+                cur = next_cur
+            }
+            if spec_adaptive {
+                if accept_n == g_take && cur_gamma < 7u32 { cur_gamma += 1u32 }
+                else if accept_n * 2u32 < g_take && cur_gamma > 2u32 { cur_gamma -= 1u32 }
+            }
+        }
+        draft_gr.release()
+    } else {
+        t1 = std.perf.now_ns()
+        for _s in 0u32..n {
+            gr.step(cur, pos)?
+            pos += 1
+            if !dumped && !dump_logits.is_empty() {
+                let lb: Vec<u8> = Vec.filled(n_vocab.to_u64() * 4u64, 0u8)
+                gr.logits.read(0, mut lb)?
+                d2_write_file_bytes(dump_logits, lb.view_of())?
+                dumped = true
+            }
+            let t = gr.last_token()?
+            if ignore_eos && tok.is_eog(t) {
+                let lv = gr.logits()?
+                let best: u32 = 0
+                let best_v = std.f32.from_bits(0xFF800000u32)
+                for id in 0u32..n_vocab {
+                    if !tok.is_eog(id) && lv[id.to_u64()] > best_v { best = id; best_v = lv[id.to_u64()] }
+                }
+                t = best
+            }
+            if !ignore_eos && tok.is_eog(t) { break }
+            gen.push(t)
+            if !json { out(dec.push(tok.token_bytes(t)))? }
+            cur = t
+        }
+    }
+    gr.release()
+    let t2 = std.perf.now_ns()
+    let mode_s = if use_last { "last_loop" } else { "per_loop" }
+    let qname = d2_kv_quant_name(kv_quant)
+    let box_s = if kv_box_prune { "true" } else { "false" }
+    if json {
+        out("{\"loops\": $use_loops, \"kv_mode\": \"$mode_s\", \"kv_quant\": \"$qname\", \"kv_box_prune\": $box_s, \"kv_layers\": ${gr.kv_layers}, \"kv_bytes\": ${gr.kv_bytes}, \"gdp_layers\": ${gr.gdp_layers}, \"spec_draft_loops\": $spec_draft_loops, \"spec_gamma\": $spec_gamma, \"spec_rounds\": $spec_rounds, \"spec_drafted\": $spec_drafted, \"spec_accepted\": $spec_accepted, \"cache\": \"$cache_status\", \"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(gen)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
+    } else {
+        out("${dec.finish()}\n")?
+    }
+    std.sys.Stdio.eprintln("dory2 k=$use_loops $mode_s kv=$qname(box=$kv_box_prune,${gr.kv_bytes}B) spec=$spec_draft_loops(g=$spec_gamma,acc=$spec_accepted/$spec_drafted/$spec_rounds) cache=$cache_status (kv=${gr.kv_layers}, gdp=${gr.gdp_layers}) prompt ${ids.len()} tok, prefill ${ms(t1 - t0)} ms (${per_sec(ids.len() - 1, t1 - t0)} tok/s), decode ${gen.len()} tok in ${ms(t2 - t1)} ms (${per_sec(gen.len(), t2 - t1)} tok/s)")
+}

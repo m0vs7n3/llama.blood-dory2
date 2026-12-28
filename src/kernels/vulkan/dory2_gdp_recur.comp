@@ -1,0 +1,140 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Zero-barrier 4-subgroup register-resident rank-m Gated DeltaProduct (GDP) recurrence.
+// Exact for Dory 2.0 on subgroup_size=32 GPUs (sk=64, sv=32):
+//   local_size_x = 128 = 4 subgroups x 32 lanes.
+//   Each subgroup owns 8 value rows (j = sg*8 + r); each lane holds 2 key cols (lane, lane+32).
+//   ZERO shared memory and ZERO barrier() calls inside the token loop.
+// Bindings:
+//   0=conv_out [n, cd], 1=a_raw [n, hv], 2=b_raw [n, m*hv], 3=z [n, vd],
+//   4=ssm_a [hv], 5=ssm_dt [hv], 6=state [hv, sv, sk] (rw), 7=out [n, vd]
+// Params: p[0]=n, p[1]=sk (64), p[2]=sv (32), p[3]=hk (8), p[4]=hv (96), p[5]=m (3)
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { float x[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { float x[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { float x[]; } b4;
+layout(std430, set=0, binding=5) readonly buffer B5 { float x[]; } b5;
+layout(std430, set=0, binding=6) buffer B6 { float x[]; } b6;
+layout(std430, set=0, binding=7) writeonly buffer B7 { float x[]; } b7;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint a = gl_WorkGroupID.y;
+    uint gy = gl_NumWorkGroups.y;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint n = pc.p[0];
+    uint sk = pc.p[1];
+    uint sv = pc.p[2];
+    uint hk = pc.p[3];
+    uint hv = pc.p[4];
+    uint m = pc.p[5] & 0xFFFFu;
+    uint snap_layers = pc.p[5] >> 16u;
+    if (h >= hv || sg >= 4u) return;
+
+    uint kd = hk * sk;
+    uint vd = hv * sv;
+    uint cd = m * vd + (m + 1u) * kd;
+    uint kh = h / (hv / hk);
+    float q_scale = inversesqrt(float(sk));
+
+    uint co = pc.o[0] >> 2;
+    uint ao = pc.o[1] >> 2;
+    uint bo = pc.o[2] >> 2;
+    uint zo = pc.o[3] >> 2;
+    uint sao = pc.o[4] >> 2;
+    uint dto = pc.o[5] >> 2;
+    uint sto = pc.o[6] >> 2;
+    uint oo = pc.o[7] >> 2;
+
+    bool agent_mode = (gy > 1u);
+    uint layer_elems = hv * sv * sk;
+    uint snap_stride = snap_layers * layer_elems;
+    if (agent_mode) {
+        co += a * cd;
+        ao += a * hv;
+        bo += a * m * hv;
+        zo += a * vd;
+        oo += a * vd;
+        sto += a * snap_stride;
+    }
+
+    uint j0 = sg * 8u;
+    uint sbase = sto + h * sv * sk;
+    float s0[8];
+    float s1[8];
+    for (uint r = 0u; r < 8u; r++) {
+        uint row = sbase + (j0 + r) * sk;
+        s0[r] = b6.x[row + lane];
+        s1[r] = b6.x[row + lane + 32u];
+    }
+
+    float ssm_a_h = b4.x[sao + h];
+    float dt_h = b5.x[dto + h];
+
+    for (uint t = 0u; t < n; t++) {
+        float av = b1.x[ao + t * hv + h] + dt_h;
+        float sp = (av > 20.0) ? av : log(1.0 + exp(av));
+        float decay = exp(sp * ssm_a_h);
+        for (uint r = 0u; r < 8u; r++) {
+            s0[r] *= decay;
+            s1[r] *= decay;
+        }
+
+        uint cbase = co + t * cd;
+        for (uint sub = 0u; sub < m; sub++) {
+            uint kbase = cbase + m * vd + sub * kd + kh * sk;
+            float k0 = b0.x[kbase + lane];
+            float k1 = b0.x[kbase + lane + 32u];
+            float kss = subgroupAdd(k0 * k0 + k1 * k1);
+            float kinv = inversesqrt(kss + 1e-6);
+            k0 *= kinv;
+            k1 *= kinv;
+            float beta = 1.0 / (1.0 + exp(-b2.x[bo + (t * m + sub) * hv + h]));
+            uint vbase = cbase + sub * vd + h * sv + j0;
+            for (uint r = 0u; r < 8u; r++) {
+                float dot = subgroupAdd(s0[r] * k0 + s1[r] * k1);
+                float vj = b0.x[vbase + r];
+                float delta = (vj - dot) * beta;
+                s0[r] += delta * k0;
+                s1[r] += delta * k1;
+            }
+        }
+
+        uint qbase = cbase + m * (vd + kd) + kh * sk;
+        float q0 = b0.x[qbase + lane];
+        float q1 = b0.x[qbase + lane + 32u];
+        float qss = subgroupAdd(q0 * q0 + q1 * q1);
+        float qinv = inversesqrt(qss + 1e-6) * q_scale;
+        q0 *= qinv;
+        q1 *= qinv;
+        uint zbase = zo + t * vd + h * sv + j0;
+        uint obase = oo + t * vd + h * sv + j0;
+        for (uint r = 0u; r < 8u; r++) {
+            float oj = subgroupAdd(s0[r] * q0 + s1[r] * q1);
+            if (lane == 0u) {
+                float zv = b3.x[zbase + r];
+                b7.x[obase + r] = oj * (zv / (1.0 + exp(-zv)));
+            }
+        }
+
+        if (!agent_mode && snap_layers > 0u) {
+            uint sn_base = sbase + (1u + t) * snap_stride;
+            for (uint r = 0u; r < 8u; r++) {
+                uint row = sn_base + (j0 + r) * sk;
+                b6.x[row + lane] = s0[r];
+                b6.x[row + lane + 32u] = s1[r];
+            }
+        }
+    }
+
+    for (uint r = 0u; r < 8u; r++) {
+        uint row = sbase + (j0 + r) * sk;
+        b6.x[row + lane] = s0[r];
+        b6.x[row + lane + 32u] = s1[r];
+    }
+}

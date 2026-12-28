@@ -1,0 +1,55 @@
+#version 450
+// Fused Dory 2.0 elementwise operations.
+// Bindings: 0=a, 1=b, 2=c, 3=d, 4=e, 5=out
+// Params p[0]=mode, p[1]=n_rows, p[2]=dim, p[3]=flags
+//   mode 0 (relu2):         out[i] = max(0, a[i])^2
+//   mode 1 (row_mul):       out[r*dim+j] = a[r*dim+j] * b[j]
+//   mode 2 (gated_res_add): out[r*dim+j] = a[r*dim+j] + b[r*dim+j] * c[j]
+//   mode 3 (bias_add):      out[r*dim+j] = a[r*dim+j] + b[j]
+//   mode 4 (seam_update):   beta = sigmoid(c[i]) * d[j]; ns = a[i] + beta*(b[i]-a[i]); out[i] = a[i] + (ns-a[i])*e[j]
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { float x[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { float x[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { float x[]; } b4;
+layout(std430, set=0, binding=5) writeonly buffer B5 { float x[]; } b5;
+
+void main() {
+    uint mode = pc.p[0];
+    uint n_rows = pc.p[1];
+    uint dim = pc.p[2];
+    uint total = n_rows * dim;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint col = idx % dim;
+
+    uint ao = pc.o[0] >> 2;
+    uint bo = pc.o[1] >> 2;
+    uint co = pc.o[2] >> 2;
+    uint doff = pc.o[3] >> 2;
+    uint eo = pc.o[4] >> 2;
+    uint oo = pc.o[5] >> 2;
+
+    if (mode == 0u) {
+        float v = max(0.0, b0.x[ao + idx]);
+        b5.x[oo + idx] = v * v;
+    } else if (mode == 1u) {
+        b5.x[oo + idx] = b0.x[ao + idx] * b1.x[bo + col];
+    } else if (mode == 2u) {
+        b5.x[oo + idx] = b0.x[ao + idx] + b1.x[bo + idx] * b2.x[co + col];
+    } else if (mode == 3u) {
+        b5.x[oo + idx] = b0.x[ao + idx] + b1.x[bo + col];
+    } else if (mode == 4u) {
+        float st = b0.x[ao + idx];
+        float cur = b1.x[bo + idx];
+        float su = b2.x[co + idx];
+        float alpha = b3.x[doff + col];
+        float eg = b4.x[eo + col];
+        float sig = 1.0 / (1.0 + exp(-su));
+        float beta = sig * alpha;
+        float ns = st + beta * (cur - st);
+        b5.x[oo + idx] = st + (ns - st) * eg;
+    }
+}

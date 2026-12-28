@@ -1,0 +1,52 @@
+{
+  "startup_s": 2.26,
+  "health_initial": {
+    "status": "ok",
+    "architecture": "dory2",
+    "model": "Nemotron-Labs-Dory2.0-4B-Q4_K_M",
+    "loops": 4,
+    "kv_mode": "last_loop",
+    "kv_quant": "turbo3",
+    "kv_bytes": 52002816,
+    "active": 0,
+    "queued": 0,
+    "steps": 1,
+    "prefix_cache_hits": 0,
+    "prefix_cache_tokens": 0
+  },
+  "health_after": {
+    "status": "ok",
+    "architecture": "dory2",
+    "model": "Nemotron-Labs-Dory2.0-4B-Q4_K_M",
+    "loops": 4,
+    "kv_mode": "last_loop",
+    "kv_quant": "turbo3",
+    "kv_bytes": 52002816,
+    "active": 0,
+    "queued": 0,
+    "steps": 166,
+    "prefix_cache_hits": 1,
+    "prefix_cache_tokens": 26
+  },
+  "models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "Nemotron-Labs-Dory2.0-4B-Q4_K_M",
+        "object": "model",
+        "created": 1798379173,
+        "owned_by": "local"
+      }
+    ]
+  },
+  "anthropic_text": "323",
+  "anthropic_ok": true,
+  "reasoning_s": 4.83,
+  "reasoning_text": "To find the average speed, use the formula:\n\n**Average Speed = Distance \u00f7 Time**\n\nPlugging in the values:\n\n**60 miles \u00f7 1.5 hours = ? mph**\n\n**60 \u00f7 1.5 = 40 mph**\n\nThe train's average speed is **40 mph**.",
+  "reasoning_ok": true,
+  "coding_s": 5.75,
+  "coding_text": "```python\ndef is_balanced(s: str) -> bool:\n    matching = {')': '(', ']': '[', '}': '{'}\n    stack = []\n    for char in s:\n        if char in matching:\n            if not stack or stack[-1] != matching[char]:\n                return False\n            stack.pop()\n        else:\n            stack.append(char)\n    return not stack\n```",
+  "coding_exec_ok": true,
+  "coding_exec_err": "",
+  "prefix_cache_hits": 1
+}

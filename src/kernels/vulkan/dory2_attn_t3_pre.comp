@@ -1,0 +1,275 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Tiled GQA TurboQuant `turbo3` prefill attention (24x KV reuse for Dory 2.0: R=3, 8 rows/WG).
+//   - Grid: [(n + 7) / 8, G, 1], Workgroup: [256, 1, 1] (8 subgroups x 32 lanes, vec4/lane).
+//   - Each subgroup handles 1 query row (r = tile_r * 8 + sg) x ALL R = H/G (<=4) query heads
+//     sharing KV head g. All 8 subgroups walk the EXACT same g KV sequence together ->
+//     8x L1 reuse x Rx GQA register reuse = up to 24x fewer DRAM reads & Rx fewer bit-plane unpacks!
+//   - ZERO barrier() calls inside the hot token loop!
+// Exact same 9-binding ABI as dory2_attn_t3.comp.
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { uint w[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { uint w[]; } b4;
+layout(std430, set=0, binding=5) readonly buffer B5 { uint w[]; } b5;
+layout(std430, set=0, binding=6) writeonly buffer B6 { float x[]; } b6;
+layout(std430, set=0, binding=7) readonly buffer B7 { uint x[]; } b7;
+
+const float FWHT_SCALE = 0.08838834764831845;
+const float QJL_SCALE = 0.11077836568159505;
+const uint SEED_K = 0x9E3779B9u;
+const uint SEED_QJL = 0x85EBCA6Bu;
+const uint SEED_V = 0xC2B2AE35u;
+const uint PIN_CAP = 196u;
+const uint SINK_N = 4u;
+const uint WIN_N = 64u;
+const uint WIN_RING = 192u;
+const float C3[8] = float[8](-2.1519927, -1.3439093, -0.7560052, -0.2450942, 0.2450942, 0.7560052, 1.3439093, 2.1519927);
+
+#include "inc/dory2_sign_of.inc"
+
+vec4 sign_of4(uint seed, uint d0) {
+    return vec4(sign_of(seed, d0), sign_of(seed, d0 + 1u), sign_of(seed, d0 + 2u), sign_of(seed, d0 + 3u));
+}
+
+shared float wbuf[8 * 128];
+
+void fwht128_sg(uint base, uint lane) {
+    // 7 butterfly stages across this subgroup's private 128-float slice in lockstep across all 8 subgroups.
+    for (uint step = 1u; step < 128u; step <<= 1u) {
+        barrier();
+        for (uint p = lane; p < 64u; p += 32u) {
+            uint block = p / step;
+            uint idx = p % step;
+            uint i0 = base + block * step * 2u + idx;
+            uint i1 = i0 + step;
+            float a = wbuf[i0];
+            float b = wbuf[i1];
+            wbuf[i0] = a + b;
+            wbuf[i1] = a - b;
+        }
+    }
+    barrier();
+    uint d0 = base + lane * 4u;
+    wbuf[d0 + 0u] *= FWHT_SCALE;
+    wbuf[d0 + 1u] *= FWHT_SCALE;
+    wbuf[d0 + 2u] *= FWHT_SCALE;
+    wbuf[d0 + 3u] *= FWHT_SCALE;
+    barrier();
+}
+
+#include "inc/dory2_load_f16_4.inc"
+
+void main() {
+    uint tile_r = gl_WorkGroupID.x;
+    uint g = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint n = pc.p[0];
+    uint H = pc.p[1];
+    uint G = pc.p[2];
+    uint cap = pc.p[3];
+    uint n_blocks = pc.p[4];
+    float scale = uintBitsToFloat(pc.p[5]);
+    uint flags = pc.p[6];
+    uint R = H / G;
+    if (g >= G || R > 4u) return;
+
+    uint row = tile_r * 8u + sg;
+    bool valid = (row < n);
+
+    uint qo = pc.o[0] >> 2;
+    uint kt3o = pc.o[1] >> 2;
+    uint vt3o = pc.o[2] >> 2;
+    uint pko = pc.o[3] >> 2;
+    uint pvo = pc.o[4] >> 2;
+    uint bxo = pc.o[5] >> 2;
+    uint oo = pc.o[6] >> 2;
+    uint po = pc.o[7] >> 2;
+
+    uint d0 = lane * 4u;
+    uint sbase = sg * 128u;
+    vec4 sk4 = sign_of4(SEED_K, d0);
+    vec4 sq4 = sign_of4(SEED_QJL, d0);
+    vec4 sv4 = sign_of4(SEED_V, d0);
+
+    vec4 q_orig[4];
+    vec4 q_rot[4];
+    vec4 q_qjl[4];
+
+    // Precompute rotated queries for all R GQA heads in lockstep across all 8 subgroups.
+    for (uint ri = 0u; ri < R; ri++) {
+        uint h = g * R + ri;
+        vec4 qv = vec4(0.0);
+        if (valid) {
+            uint qb = qo + (row * H + h) * 128u + d0;
+            qv = vec4(b0.x[qb], b0.x[qb + 1u], b0.x[qb + 2u], b0.x[qb + 3u]);
+        }
+        q_orig[ri] = qv;
+        vec4 qs = qv * sk4;
+        wbuf[sbase + d0 + 0u] = qs.x;
+        wbuf[sbase + d0 + 1u] = qs.y;
+        wbuf[sbase + d0 + 2u] = qs.z;
+        wbuf[sbase + d0 + 3u] = qs.w;
+        fwht128_sg(sbase, lane);
+        vec4 qr = vec4(wbuf[sbase + d0], wbuf[sbase + d0 + 1u], wbuf[sbase + d0 + 2u], wbuf[sbase + d0 + 3u]);
+        q_rot[ri] = qr;
+        vec4 qq_in = qr * sq4;
+        wbuf[sbase + d0 + 0u] = qq_in.x;
+        wbuf[sbase + d0 + 1u] = qq_in.y;
+        wbuf[sbase + d0 + 2u] = qq_in.z;
+        wbuf[sbase + d0 + 3u] = qq_in.w;
+        fwht128_sg(sbase, lane);
+        q_qjl[ri] = vec4(wbuf[sbase + d0], wbuf[sbase + d0 + 1u], wbuf[sbase + d0 + 2u], wbuf[sbase + d0 + 3u]);
+    }
+
+    float m[4];
+    float z[4];
+    vec4 acc_pin[4];
+    vec4 acc_rot[4];
+    for (uint ri = 0u; ri < 4u; ri++) {
+        m[ri] = -3.4e38;
+        z[ri] = 0.0;
+        acc_pin[ri] = vec4(0.0);
+        acc_rot[ri] = vec4(0.0);
+    }
+
+    if (valid) {
+        uint pos = b7.x[po + row];
+        uint wword = lane >> 3;
+        uint wsh = (lane & 7u) * 4u;
+
+        uint sink_end = min(SINK_N, pos + 1u);
+        uint win_start = (pos + 1u > WIN_N) ? (pos + 1u - WIN_N) : 0u;
+        if (win_start < sink_end) win_start = sink_end;
+
+        // 1. Exact FP16 sinks [0, sink_end) — ZERO barriers!
+        for (uint j = 0u; j < sink_end; j++) {
+            uint pword = pko + (g * PIN_CAP + j) * 64u;
+            vec4 kv = load_f16_4_pk(pword, lane);
+            uint vpword = pvo + (g * PIN_CAP + j) * 64u;
+            vec4 vv = load_f16_4_pv(vpword, lane);
+            for (uint ri = 0u; ri < R; ri++) {
+                float sc = subgroupAdd(dot(q_orig[ri], kv)) * scale;
+                float nm = max(m[ri], sc);
+                float alpha = (z[ri] > 0.0) ? exp(m[ri] - nm) : 0.0;
+                float wj = exp(sc - nm);
+                m[ri] = nm;
+                z[ri] = z[ri] * alpha + wj;
+                acc_pin[ri] = acc_pin[ri] * alpha + wj * vv;
+                acc_rot[ri] *= alpha;
+            }
+        }
+
+        // 2. Exact FP16 recent window [win_start, pos] — ZERO barriers!
+        for (uint j = win_start; j <= pos; j++) {
+            uint slot = SINK_N + (j % WIN_RING);
+            uint pword = pko + (g * PIN_CAP + slot) * 64u;
+            vec4 kv = load_f16_4_pk(pword, lane);
+            uint vpword = pvo + (g * PIN_CAP + slot) * 64u;
+            vec4 vv = load_f16_4_pv(vpword, lane);
+            for (uint ri = 0u; ri < R; ri++) {
+                float sc = subgroupAdd(dot(q_orig[ri], kv)) * scale;
+                float nm = max(m[ri], sc);
+                float alpha = (z[ri] > 0.0) ? exp(m[ri] - nm) : 0.0;
+                float wj = exp(sc - nm);
+                m[ri] = nm;
+                z[ri] = z[ri] * alpha + wj;
+                acc_pin[ri] = acc_pin[ri] * alpha + wj * vv;
+                acc_rot[ri] *= alpha;
+            }
+        }
+
+        // 3. Cold compressed `turbo3` [sink_end, win_start) — ZERO barriers, Rx GQA decode reuse!
+        bool use_box = ((flags & 1u) != 0u) && (pos >= 2048u) && (n_blocks > 0u);
+        uint first_blk = sink_end >> 5;
+        uint last_blk = (win_start > sink_end) ? ((win_start - 1u) >> 5) : 0u;
+        if (win_start > sink_end) {
+            for (uint blk = first_blk; blk <= last_blk; blk++) {
+                uint j0 = max(blk << 5, sink_end);
+                uint j1 = min((blk + 1u) << 5, win_start);
+                if (use_box && (j0 == (blk << 5)) && (j1 == ((blk + 1u) << 5))) {
+                    uint bbase = bxo + (g * n_blocks + blk) * 128u;
+                    vec4 mn = load_f16_4_bx(bbase, lane);
+                    vec4 mx = load_f16_4_bx(bbase + 64u, lane);
+                    bool skip = true;
+                    for (uint ri = 0u; ri < R; ri++) {
+                        vec4 ubv = max(q_orig[ri] * mn, q_orig[ri] * mx);
+                        float ub = subgroupAdd(ubv.x + ubv.y + ubv.z + ubv.w) * scale;
+                        if (ub >= m[ri] - 14.0) skip = false;
+                    }
+                    if (skip) continue;
+                }
+                for (uint j = j0; j < j1; j++) {
+                    uint krec = kt3o + (g * cap + j) * 17u;
+                    uint n0 = (b1.w[krec + wword] >> wsh) & 0xFu;
+                    uint n1 = (b1.w[krec + 4u + wword] >> wsh) & 0xFu;
+                    uint n2 = (b1.w[krec + 8u + wword] >> wsh) & 0xFu;
+                    uint nq = (b1.w[krec + 12u + wword] >> wsh) & 0xFu;
+                    vec2 km = unpackHalf2x16(b1.w[krec + 16u]);
+                    float qjl_s = QJL_SCALE * km.y;
+
+                    vec4 kc = km.x * vec4(
+                        C3[(n0 & 1u) | ((n1 & 1u) << 1) | ((n2 & 1u) << 2)],
+                        C3[((n0 >> 1) & 1u) | (((n1 >> 1) & 1u) << 1) | (((n2 >> 1) & 1u) << 2)],
+                        C3[((n0 >> 2) & 1u) | (((n1 >> 2) & 1u) << 1) | (((n2 >> 2) & 1u) << 2)],
+                        C3[((n0 >> 3) & 1u) | (((n1 >> 3) & 1u) << 1) | (((n2 >> 3) & 1u) << 2)]
+                    );
+                    vec4 qs = qjl_s * vec4(
+                        ((nq & 1u) != 0u) ? 1.0 : -1.0,
+                        ((nq & 2u) != 0u) ? 1.0 : -1.0,
+                        ((nq & 4u) != 0u) ? 1.0 : -1.0,
+                        ((nq & 8u) != 0u) ? 1.0 : -1.0
+                    );
+
+                    uint vrec = vt3o + (g * cap + j) * 13u;
+                    uint m0 = (b2.w[vrec + wword] >> wsh) & 0xFu;
+                    uint m1 = (b2.w[vrec + 4u + wword] >> wsh) & 0xFu;
+                    uint m2 = (b2.w[vrec + 8u + wword] >> wsh) & 0xFu;
+                    float sv_tok = uintBitsToFloat(b2.w[vrec + 12u]);
+                    vec4 vc = sv_tok * vec4(
+                        C3[(m0 & 1u) | ((m1 & 1u) << 1) | ((m2 & 1u) << 2)],
+                        C3[((m0 >> 1) & 1u) | (((m1 >> 1) & 1u) << 1) | (((m2 >> 1) & 1u) << 2)],
+                        C3[((m0 >> 2) & 1u) | (((m1 >> 2) & 1u) << 1) | (((m2 >> 2) & 1u) << 2)],
+                        C3[((m0 >> 3) & 1u) | (((m1 >> 3) & 1u) << 1) | (((m2 >> 3) & 1u) << 2)]
+                    );
+
+                    for (uint ri = 0u; ri < R; ri++) {
+                        float sc = subgroupAdd(dot(q_rot[ri], kc) + dot(q_qjl[ri], qs)) * scale;
+                        float nm = max(m[ri], sc);
+                        float alpha = (z[ri] > 0.0) ? exp(m[ri] - nm) : 0.0;
+                        float wj = exp(sc - nm);
+                        m[ri] = nm;
+                        z[ri] = z[ri] * alpha + wj;
+                        acc_pin[ri] *= alpha;
+                        acc_rot[ri] = acc_rot[ri] * alpha + wj * vc;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Final single inverse FWHT-128 per GQA head in lockstep across all 8 subgroups.
+    for (uint ri = 0u; ri < R; ri++) {
+        wbuf[sbase + d0 + 0u] = acc_rot[ri].x;
+        wbuf[sbase + d0 + 1u] = acc_rot[ri].y;
+        wbuf[sbase + d0 + 2u] = acc_rot[ri].z;
+        wbuf[sbase + d0 + 3u] = acc_rot[ri].w;
+        fwht128_sg(sbase, lane);
+        if (valid) {
+            uint h = g * R + ri;
+            vec4 inv_v = vec4(wbuf[sbase + d0], wbuf[sbase + d0 + 1u], wbuf[sbase + d0 + 2u], wbuf[sbase + d0 + 3u]) * sv4;
+            vec4 res = (z[ri] > 0.0) ? ((acc_pin[ri] + inv_v) / z[ri]) : vec4(0.0);
+            uint ob = oo + (row * H + h) * 128u + d0;
+            b6.x[ob + 0u] = res.x;
+            b6.x[ob + 1u] = res.y;
+            b6.x[ob + 2u] = res.z;
+            b6.x[ob + 3u] = res.w;
+        }
+    }
+}

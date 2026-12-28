@@ -1,0 +1,44 @@
+#version 450
+// Per-group RMSNorm * weight (e.g., 8 groups of 384 over 3072).
+// Bindings: 0=x [n, groups*group_dim], 1=w [groups*group_dim], 2=out [n, groups*group_dim]
+// Params: p[0]=n, p[1]=groups, p[2]=group_dim, p[3]=eps_bits
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) writeonly buffer B2 { float x[]; } b2;
+
+shared float red[256];
+
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.p[0];
+    uint groups = pc.p[1];
+    uint gdim = pc.p[2];
+    float eps = uintBitsToFloat(pc.p[3]);
+    if (gid >= n * groups) return;
+
+    uint row = gid / groups;
+    uint g = gid % groups;
+    uint total = groups * gdim;
+    uint xbase = (pc.o[0] >> 2) + row * total + g * gdim;
+    uint wbase = (pc.o[1] >> 2) + g * gdim;
+    uint obase = (pc.o[2] >> 2) + row * total + g * gdim;
+
+    float ss = 0.0;
+    for (uint i = tid; i < gdim; i += 256u) {
+        float v = b0.x[xbase + i];
+        ss += v * v;
+    }
+    red[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] / float(gdim) + eps);
+    for (uint i = tid; i < gdim; i += 256u) {
+        b2.x[obase + i] = b0.x[xbase + i] * inv * b1.x[wbase + i];
+    }
+}

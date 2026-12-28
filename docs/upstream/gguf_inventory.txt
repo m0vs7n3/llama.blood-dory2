@@ -1,0 +1,841 @@
+file: models/Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf
+magic: b'GGUF' version: 3 tensors: 774 kv: 53
+
+=== METADATA ===
+general.architecture (t=8) = 'dory2'
+general.type (t=8) = 'model'
+general.sampling.top_p (t=6) = 0.949999988079071
+general.sampling.temp (t=6) = 1.0
+general.name (t=8) = 'NVIDIA-Nemotron-Labs-Dory2.0-4B'
+general.version (t=8) = '2.0'
+general.basename (t=8) = 'Dory2.0'
+general.size_label (t=8) = '4B'
+general.url (t=8) = 'https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF'
+dory2.block_count (t=4) = 52
+dory2.context_length (t=4) = 262144
+dory2.embedding_length (t=4) = 3072
+dory2.feed_forward_length (t=4) = 12288
+dory2.attention.head_count (t=4) = 24
+dory2.attention.head_count_kv (t=4) = 8
+dory2.attention.layer_norm_rms_epsilon (t=6) = 9.999999747378752e-06
+dory2.attention.key_length (t=4) = 128
+dory2.attention.value_length (t=4) = 128
+dory2.input_layer_count (t=4) = 14
+dory2.recurrent_layer_count (t=4) = 24
+dory2.output_layer_count (t=4) = 14
+dory2.num_loops (t=4) = 4
+dory2.layer_pattern (t=8) = 'M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-'
+dory2.recurrent_kv_cache_mode (t=8) = 'per_loop'
+dory2.loop_conditioning.hidden_size (t=4) = 256
+dory2.loop_conditioning.max_loops (t=4) = 4
+dory2.loop_adapter_rank (t=4) = 256
+dory2.loop_input_mixing (t=7) = True
+dory2.ssm.conv_kernel (t=4) = 4
+dory2.ssm.inner_size (t=4) = 3072
+dory2.ssm.state_size (t=4) = 64
+dory2.ssm.time_step_rank (t=4) = 96
+dory2.ssm.group_count (t=4) = 8
+dory2.ssm.householder_count (t=4) = 3
+tokenizer.ggml.model (t=8) = 'gpt2'
+tokenizer.ggml.pre (t=8) = 'pixtral'
+tokenizer.ggml.tokens (t=9) = '<array type=8 count=131072 (skipped)>'
+tokenizer.ggml.token_type (t=9) = '<array type=5 count=131072 (skipped)>'
+tokenizer.ggml.merges (t=9) = '<array type=8 count=269443 (skipped)>'
+tokenizer.ggml.bos_token_id (t=4) = 1
+tokenizer.ggml.eos_token_id (t=4) = 11
+tokenizer.ggml.unknown_token_id (t=4) = 0
+tokenizer.ggml.padding_token_id (t=4) = 11
+tokenizer.ggml.add_bos_token (t=7) = False
+tokenizer.ggml.add_eos_token (t=7) = False
+tokenizer.chat_template (t=8) = '{% macro render_extra_keys(json_dict, handled_keys) %}\n    {%- if json_dict is mapping %}\n        {%- for json_key in json_dict if json_key not in handled_keys %}\n            {%- if json_dict[json_key] is mapping or (json_dict[json_key] is sequence and json_dict[json_key] is not string) %}\n                {{- \'\\n<\' ~ json_key ~ \'>\' ~ (json_dict[json_key] | tojson | safe) ~ \'</\' ~ json_key ~ \'>\' }}\n            {%- else %}\n                {{-\'\\n<\' ~ json_key ~ \'>\' ~ (json_dict[json_key] | string) ~ \'</\' ~ json_key ~ \'>\' }}\n            {%- endif %}\n        {%- endfor %}\n    {%- endif %}\n{% endmacro %}\n{%- set enable_thinking = enable_thinking if enable_thinking is defined else True %}\n{%- set medium_effort = medium_effort if medium_effort is defined else False %}\n{%- set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True %}\n{%- set ns = namespace(last_user_idx = -1) %}\n{%- set loop_messages = messages %}\n{%- for m in loop_messages %}\n  {%- if m["role"] == "user" %}\n    {%- set ns.last_user_idx = loop.index0 %}\n  {%- endif %}\n{%- endfor %}\n{%- if messages[0]["role"] == "system" %}\n    {%- set system_message = messages[0]["content"] %}\n    {%- set loop_messages = messages[1:] %}\n{%- else %}\n    {%- set system_message = "" %}\n    {%- set loop_messages = messages %}\n{%- endif %}\n{%- if not tools is defined %}\n    {%- set tools = [] %}\n{%- endif %}\n{%- set ns = namespace(last_user_idx = -1) %}\n{%- for m in loop_messages %}\n  {%- if m["role"] == "user" %}\n    {%- set ns.last_user_idx = loop.index0 %}\n  {%- endif %}\n{%- endfor %}\n{%- if system_message is defined %}\n    {{- "<|im_start|>system\\n" + system_message }}\n{%- else %}\n    {%- if tools is iterable and tools | length > 0 %}\n        {{- "<|im_start|>system\\n" }}\n    {%- endif %}\n{%- endif %}\n{%- if tools is iterable and tools | length > 0 %}\n    {%- if system_message is defined and system_message | length > 0 %}\n        {{- "\\n\\n" }}\n    {%- endif %}\n    {{- "# Tools\\n\\nYou have access to the following functions:\\n\\n" }}\n    {{- "<tools>" }}\n    {%- for tool in tools %}\n        {%- if tool.function is defined %}\n            {%- set tool = tool.function %}\n        {%- endif %}\n        {{- "\\n<function>\\n<name>" ~ tool.name ~ "</name>" }}\n        {%- if tool.description is defined %}\n            {{- \'\\n<description>\' ~ (tool.description | trim) ~ \'</description>\' }}\n        {%- endif %}\n        {{- \'\\n<parameters>\' }}\n        {%- if tool.parameters is defined and tool.parameters is mapping and tool.parameters.properties is defined and tool.parameters.properties is mapping %}\n            {%- for param_name, param_fields in tool.parameters.properties|items %}\n                {{- \'\\n<parameter>\' }}\n                {{- \'\\n<name>\' ~ param_name ~ \'</name>\' }}\n                {%- if param_fields.type is defined %}\n                    {{- \'\\n<type>\' ~ (param_fields.type | string) ~ \'</type>\' }}\n                {%- endif %}\n                {%- if param_fields.description is defined %}\n                    {{- \'\\n<description>\' ~ (param_fields.description | trim) ~ \'</description>\' }}\n                {%- endif %}\n                {%- if param_fields.enum is defined %}\n                    {{- \'\\n<enum>\' ~ (param_fields.enum | tojson | safe) ~ \'</enum>\' }}\n                {%- endif %}\n                {%- set handled_keys = [\'name\', \'type\', \'description\', \'enum\'] %}\n                {{- render_extra_keys(param_fields, handled_keys) }}\n                {{- \'\\n</parameter>\' }}\n            {%- endfor %}\n        {%- endif %}\n        {% set handled_keys = [\'type\', \'properties\', \'required\'] %}\n        {{- render_extra_keys(tool.parameters, handled_keys) }}\n        {%- if tool.parameters is defined and tool.parameters.required is defined %}\n            {{- \'\\n<required>\' ~ (tool.parameters.required | tojson | safe) ~ \'</required>\' }}\n        {%- endif %}\n        {{- \'\\n</parameters>\' }}\n        {%- set handled_keys = [\'type\', \'name\', \'description\', \'parameters\'] %}\n        {{- render_extra_keys(tool, handled_keys) }}\n        {{- \'\\n</function>\' }}\n    {%- endfor %}\n    {{- "\\n</tools>" }}\n    {{- \'\\n\\nIf you choose to call a function ONLY reply in the following format with NO suffix:\\n\\n<tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>\\nvalue_1\\n</parameter>\\n<parameter=example_parameter_2>\\nThis is the value for the second parameter\\nthat can span\\nmultiple lines\\n</parameter>\\n</function>\\n</tool_call>\\n\\n<IMPORTANT>\\nReminder:\\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\\n- Required parameters MUST be specified\\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\\n</IMPORTANT>\' }}\n{%- endif %}\n{%- if system_message is defined %}\n    {{- \'<|im_end|>\\n\' }}\n{%- else %}\n    {%- if tools is iterable and tools | length > 0 %}\n        {{- \'<|im_end|>\\n\' }}\n    {%- endif %}\n{%- endif %}\n{%- for message in loop_messages %}\n    {%- if message.role == "assistant" %}\n        {%- if message.reasoning_content is defined and message.reasoning_content is string and message.reasoning_content | trim | length > 0 %}\n            {%- set content = "<think>\\n" ~ message.reasoning_content ~ "</think>" ~ (message.content | default(\'\', true)) %}\n        {%- else %}\n            {%- set content = message.content | default(\'\', true) %}\n            {%- if content is string -%}\n                {%- if \'<think>\' not in content and \'</think>\' not in content -%}\n                    {%- set content = "<think></think>" ~ content -%}\n                {%- endif -%}\n            {%- else -%}\n                {%- set content = content -%}\n            {%- endif -%}\n        {%- endif %}\n        {%- if message.tool_calls is defined and message.tool_calls is iterable and message.tool_calls | length > 0 %}\n            {{- \'<|im_start|>assistant\\n\' }}\n                {%- set include_content = not (truncate_history_thinking and loop.index0 < ns.last_user_idx) %}\n                {%- if content is string and content | trim | length > 0 %}\n                    {%- if include_content %}\n                        {{- (content | trim) ~ \'\\n\' -}}\n                    {%- else %}\n                        {%- set c = (content | string) %}\n                        {%- if \'</think>\' in c %}\n                            {%- set c = c.split(\'</think>\')[-1] %}\n                        {%- elif \'<think>\' in c %}\n                            {%- set c = c.split(\'<think>\')[0] %}\n                        {%- endif %}\n                        {%- set c = "<think></think>" ~ c %}\n                        {%- if c | length > 0 %}\n                            {{- c ~ \'\\n\' -}}\n                        {%- endif %}\n                    {%- endif %}\n                {%- else %}\n                    {{- "<think></think>" -}}\n                {%- endif %}\n                {%- for tool_call in message.tool_calls %}\n                    {%- if tool_call.function is defined %}\n                        {%- set tool_call = tool_call.function %}\n                    {%- endif %}\n                    {{- \'<tool_call>\\n<function=\' ~ tool_call.name ~ \'>\\n\' -}}\n                        {%- if tool_call.arguments is defined %}\n                            {%- for args_name, args_value in tool_call.arguments|items %}\n                                {{- \'<parameter=\' ~ args_name ~ \'>\\n\' -}}\n                                    {%- set args_value = args_value | tojson | safe if args_value is mapping or (args_value is sequence and args_value is not string) else args_value | string %}\n                                {{- args_value ~ \'\\n</parameter>\\n\' -}}\n                            {%- endfor %}\n                        {%- endif %}\n                    {{- \'</function>\\n</tool_call>\\n\' -}}\n                {%- endfor %}\n                {{- \'<|im_end|>\\n\' }}\n        {%- else %}\n            {%- if not (truncate_history_thinking and loop.index0 < ns.last_user_idx) %}\n                {{- \'<|im_start|>assistant\\n\' ~ (content | default(\'\', true) | string | trim) ~ \'<|im_end|>\\n\' }}\n            {%- else %}\n                {%- set c = (content | default(\'\', true) | string) %}\n                {%- if \'<think>\' in c and \'</think>\' in c %}\n                    {%- set c = "<think></think>" ~ c.split(\'</think>\')[-1] %}\n                {%- endif %}\n                {%- set c = c | trim %}\n                {%- if c | length > 0 %}\n                    {{- \'<|im_start|>assistant\\n\' ~ c ~ \'<|im_end|>\\n\' }}\n                {%- else %}\n                    {{- \'<|im_start|>assistant\\n<|im_end|>\\n\' }}\n                {%- endif %}\n            {%- endif %}\n        {%- endif %}\n    {%- elif message.role == "user" or message.role == "system" %}\n        {{- \'<|im_start|>\' + message.role + \'\\n\' }}\n        {%- set content = message.content | string %}\n        {%- if message.role == "user" and loop.index0 == ns.last_user_idx and medium_effort %}\n            {{- content + \'\\n\\n{reasoning effort: efficient}\' }}\n        {%- else %}\n            {{- content }}\n        {%- endif %}\n        {{- \'<|im_end|>\\n\' }}\n    {%- elif message.role == "tool" %}\n        {%- if loop.previtem and loop.previtem.role != "tool" %}\n            {{- \'<|im_start|>user\\n\' }}\n        {%- endif %}\n        {{- \'<tool_response>\\n\' }}\n        {{- message.content }}\n        {{- \'\\n</tool_response>\\n\' }}\n        {%- if not loop.last and loop.nextitem.role != "tool" %}\n            {{- \'<|im_end|>\\n\' }}\n        {%- elif loop.last %}\n            {{- \'<|im_end|>\\n\' }}\n        {%- endif %}\n    {%- else %}\n        {{- \'<|im_start|>\' + message.role + \'\\n\' + message.content + \'<|im_end|>\\n\' }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {%- if enable_thinking %}\n        {{- \'<|im_start|>assistant\\n<think>\\n\' }}\n    {%- else %}\n        {{- \'<|im_start|>assistant\\n<think></think>\' }}\n    {%- endif %}\n{%- endif %}'
+tokenizer.ggml.clean_spaces (t=7) = False
+general.quantization_version (t=4) = 2
+general.file_type (t=4) = 15
+quantize.imatrix.file (t=8) = 'imatrix-dory2-mix.gguf'
+quantize.imatrix.dataset (t=8) = 'calib-mix.txt'
+quantize.imatrix.entries_count (t=4) = 307
+quantize.imatrix.chunks_count (t=4) = 606
+
+=== TENSORS ===
+header_end=7917221 data_offset=7917248
+  loop_cond_down.bias                                     dims=[256]                type=F32      ( 0) off=           0 bytes=      1024
+  loop_cond_down.weight                                   dims=[256, 256]           type=Q8_0     ( 8) off=        1024 bytes=     69632
+  loop_cond_up.bias                                       dims=[256]                type=F32      ( 0) off=       70656 bytes=      1024
+  loop_cond_up.weight                                     dims=[512, 256]           type=Q8_0     ( 8) off=       71680 bytes=    139264
+  loop_entry_beta.bias                                    dims=[3072]               type=F32      ( 0) off=      210944 bytes=     12288
+  loop_entry_beta.weight                                  dims=[256, 3072]          type=Q8_0     ( 8) off=      223232 bytes=    835584
+  loop_entry_gamma.bias                                   dims=[3072]               type=F32      ( 0) off=     1058816 bytes=     12288
+  loop_entry_gamma.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=     1071104 bytes=    835584
+  loop_entry_norm.weight                                  dims=[3072]               type=F32      ( 0) off=     1906688 bytes=     12288
+  loop_exit_gate.bias                                     dims=[3072]               type=F32      ( 0) off=     1918976 bytes=     12288
+  loop_exit_gate.weight                                   dims=[256, 3072]          type=Q8_0     ( 8) off=     1931264 bytes=    835584
+  loop_input_mix.bias                                     dims=[3072]               type=F32      ( 0) off=     2766848 bytes=     12288
+  loop_input_mix.weight                                   dims=[256, 3072]          type=Q8_0     ( 8) off=     2779136 bytes=    835584
+  output.weight                                           dims=[3072, 131072]       type=Q6_K     (14) off=     3614720 bytes= 330301440
+  output_norm.weight                                      dims=[3072]               type=F32      ( 0) off=   333916160 bytes=     12288
+  state_alpha.weight                                      dims=[3072]               type=F32      ( 0) off=   333928448 bytes=     12288
+  state_update.bias                                       dims=[3072]               type=F32      ( 0) off=   333940736 bytes=     12288
+  state_update.weight                                     dims=[3072, 3072]         type=Q8_0     ( 8) off=   333953024 bytes=  10027008
+  token_embd.weight                                       dims=[3072, 131072]       type=Q4_K     (12) off=   343980032 bytes= 226492416
+  blk.0.attn_gate.weight                                  dims=[3072, 3072]         type=Q4_K     (12) off=   570472448 bytes=   5308416
+  blk.0.attn_k.weight                                     dims=[3072, 1536]         type=Q4_K     (12) off=   575780864 bytes=   2654208
+  blk.0.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   578435072 bytes=     12288
+  blk.0.attn_q.weight                                     dims=[3072, 512]          type=Q4_K     (12) off=   578447360 bytes=    884736
+  blk.0.attn_v.weight                                     dims=[3072, 9216]         type=Q6_K     (14) off=   579332096 bytes=  23224320
+  blk.0.ssm_a                                             dims=[96]                 type=F32      ( 0) off=   602556416 bytes=       384
+  blk.0.ssm_alpha.weight                                  dims=[3072, 96]           type=Q4_K     (12) off=   602556800 bytes=    165888
+  blk.0.ssm_beta.weight                                   dims=[3072, 288]          type=Q4_K     (12) off=   602722688 bytes=    497664
+  blk.0.ssm_conv1d.weight                                 dims=[4, 11264]           type=F32      ( 0) off=   603220352 bytes=    180224
+  blk.0.ssm_dt.bias                                       dims=[96]                 type=F32      ( 0) off=   603400576 bytes=       384
+  blk.0.ssm_norm.weight                                   dims=[3072]               type=F32      ( 0) off=   603400960 bytes=     12288
+  blk.0.ssm_out.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=   603413248 bytes=   5308416
+  blk.1.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   608721664 bytes=     12288
+  blk.1.ffn_down.weight                                   dims=[12288, 3072]        type=Q6_K     (14) off=   608733952 bytes=  30965760
+  blk.1.ffn_up.weight                                     dims=[3072, 12288]        type=Q4_K     (12) off=   639699712 bytes=  21233664
+  blk.2.attn_gate.weight                                  dims=[3072, 3072]         type=Q4_K     (12) off=   660933376 bytes=   5308416
+  blk.2.attn_k.weight                                     dims=[3072, 1536]         type=Q4_K     (12) off=   666241792 bytes=   2654208
+  blk.2.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   668896000 bytes=     12288
+  blk.2.attn_q.weight                                     dims=[3072, 512]          type=Q4_K     (12) off=   668908288 bytes=    884736
+  blk.2.attn_v.weight                                     dims=[3072, 9216]         type=Q6_K     (14) off=   669793024 bytes=  23224320
+  blk.2.ssm_a                                             dims=[96]                 type=F32      ( 0) off=   693017344 bytes=       384
+  blk.2.ssm_alpha.weight                                  dims=[3072, 96]           type=Q4_K     (12) off=   693017728 bytes=    165888
+  blk.2.ssm_beta.weight                                   dims=[3072, 288]          type=Q4_K     (12) off=   693183616 bytes=    497664
+  blk.2.ssm_conv1d.weight                                 dims=[4, 11264]           type=F32      ( 0) off=   693681280 bytes=    180224
+  blk.2.ssm_dt.bias                                       dims=[96]                 type=F32      ( 0) off=   693861504 bytes=       384
+  blk.2.ssm_norm.weight                                   dims=[3072]               type=F32      ( 0) off=   693861888 bytes=     12288
+  blk.2.ssm_out.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=   693874176 bytes=   5308416
+  blk.3.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   699182592 bytes=     12288
+  blk.3.ffn_down.weight                                   dims=[12288, 3072]        type=Q6_K     (14) off=   699194880 bytes=  30965760
+  blk.3.ffn_up.weight                                     dims=[3072, 12288]        type=Q4_K     (12) off=   730160640 bytes=  21233664
+  blk.4.attn_gate.weight                                  dims=[3072, 3072]         type=Q4_K     (12) off=   751394304 bytes=   5308416
+  blk.4.attn_k.weight                                     dims=[3072, 1536]         type=Q4_K     (12) off=   756702720 bytes=   2654208
+  blk.4.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   759356928 bytes=     12288
+  blk.4.attn_q.weight                                     dims=[3072, 512]          type=Q4_K     (12) off=   759369216 bytes=    884736
+  blk.4.attn_v.weight                                     dims=[3072, 9216]         type=Q6_K     (14) off=   760253952 bytes=  23224320
+  blk.4.ssm_a                                             dims=[96]                 type=F32      ( 0) off=   783478272 bytes=       384
+  blk.4.ssm_alpha.weight                                  dims=[3072, 96]           type=Q4_K     (12) off=   783478656 bytes=    165888
+  blk.4.ssm_beta.weight                                   dims=[3072, 288]          type=Q4_K     (12) off=   783644544 bytes=    497664
+  blk.4.ssm_conv1d.weight                                 dims=[4, 11264]           type=F32      ( 0) off=   784142208 bytes=    180224
+  blk.4.ssm_dt.bias                                       dims=[96]                 type=F32      ( 0) off=   784322432 bytes=       384
+  blk.4.ssm_norm.weight                                   dims=[3072]               type=F32      ( 0) off=   784322816 bytes=     12288
+  blk.4.ssm_out.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=   784335104 bytes=   5308416
+  blk.5.attn_k.weight                                     dims=[3072, 1024]         type=Q4_K     (12) off=   789643520 bytes=   1769472
+  blk.5.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   791412992 bytes=     12288
+  blk.5.attn_output.weight                                dims=[3072, 3072]         type=Q4_K     (12) off=   791425280 bytes=   5308416
+  blk.5.attn_q.weight                                     dims=[3072, 3072]         type=Q4_K     (12) off=   796733696 bytes=   5308416
+  blk.5.attn_v.weight                                     dims=[3072, 1024]         type=Q4_K     (12) off=   802042112 bytes=   1769472
+  blk.6.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   803811584 bytes=     12288
+  blk.6.ffn_down.weight                                   dims=[12288, 3072]        type=Q6_K     (14) off=   803823872 bytes=  30965760
+  blk.6.ffn_up.weight                                     dims=[3072, 12288]        type=Q4_K     (12) off=   834789632 bytes=  21233664
+  blk.7.attn_gate.weight                                  dims=[3072, 3072]         type=Q4_K     (12) off=   856023296 bytes=   5308416
+  blk.7.attn_k.weight                                     dims=[3072, 1536]         type=Q4_K     (12) off=   861331712 bytes=   2654208
+  blk.7.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   863985920 bytes=     12288
+  blk.7.attn_q.weight                                     dims=[3072, 512]          type=Q4_K     (12) off=   863998208 bytes=    884736
+  blk.7.attn_v.weight                                     dims=[3072, 9216]         type=Q4_K     (12) off=   864882944 bytes=  15925248
+  blk.7.ssm_a                                             dims=[96]                 type=F32      ( 0) off=   880808192 bytes=       384
+  blk.7.ssm_alpha.weight                                  dims=[3072, 96]           type=Q4_K     (12) off=   880808576 bytes=    165888
+  blk.7.ssm_beta.weight                                   dims=[3072, 288]          type=Q4_K     (12) off=   880974464 bytes=    497664
+  blk.7.ssm_conv1d.weight                                 dims=[4, 11264]           type=F32      ( 0) off=   881472128 bytes=    180224
+  blk.7.ssm_dt.bias                                       dims=[96]                 type=F32      ( 0) off=   881652352 bytes=       384
+  blk.7.ssm_norm.weight                                   dims=[3072]               type=F32      ( 0) off=   881652736 bytes=     12288
+  blk.7.ssm_out.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=   881665024 bytes=   5308416
+  blk.8.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   886973440 bytes=     12288
+  blk.8.ffn_down.weight                                   dims=[12288, 3072]        type=Q6_K     (14) off=   886985728 bytes=  30965760
+  blk.8.ffn_up.weight                                     dims=[3072, 12288]        type=Q4_K     (12) off=   917951488 bytes=  21233664
+  blk.9.attn_gate.weight                                  dims=[3072, 3072]         type=Q4_K     (12) off=   939185152 bytes=   5308416
+  blk.9.attn_k.weight                                     dims=[3072, 1536]         type=Q4_K     (12) off=   944493568 bytes=   2654208
+  blk.9.attn_norm.weight                                  dims=[3072]               type=F32      ( 0) off=   947147776 bytes=     12288
+  blk.9.attn_q.weight                                     dims=[3072, 512]          type=Q4_K     (12) off=   947160064 bytes=    884736
+  blk.9.attn_v.weight                                     dims=[3072, 9216]         type=Q6_K     (14) off=   948044800 bytes=  23224320
+  blk.9.ssm_a                                             dims=[96]                 type=F32      ( 0) off=   971269120 bytes=       384
+  blk.9.ssm_alpha.weight                                  dims=[3072, 96]           type=Q4_K     (12) off=   971269504 bytes=    165888
+  blk.9.ssm_beta.weight                                   dims=[3072, 288]          type=Q4_K     (12) off=   971435392 bytes=    497664
+  blk.9.ssm_conv1d.weight                                 dims=[4, 11264]           type=F32      ( 0) off=   971933056 bytes=    180224
+  blk.9.ssm_dt.bias                                       dims=[96]                 type=F32      ( 0) off=   972113280 bytes=       384
+  blk.9.ssm_norm.weight                                   dims=[3072]               type=F32      ( 0) off=   972113664 bytes=     12288
+  blk.9.ssm_out.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=   972125952 bytes=   5308416
+  blk.10.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=   977434368 bytes=     12288
+  blk.10.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=   977446656 bytes=  30965760
+  blk.10.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1008412416 bytes=  21233664
+  blk.11.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1029646080 bytes=   5308416
+  blk.11.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1034954496 bytes=   2654208
+  blk.11.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1037608704 bytes=     12288
+  blk.11.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1037620992 bytes=    884736
+  blk.11.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  1038505728 bytes=  15925248
+  blk.11.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1054430976 bytes=       384
+  blk.11.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1054431360 bytes=    165888
+  blk.11.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1054597248 bytes=    497664
+  blk.11.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1055094912 bytes=    180224
+  blk.11.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1055275136 bytes=       384
+  blk.11.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1055275520 bytes=     12288
+  blk.11.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1055287808 bytes=   5308416
+  blk.12.attn_k.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  1060596224 bytes=   1769472
+  blk.12.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1062365696 bytes=     12288
+  blk.12.attn_output.weight                               dims=[3072, 3072]         type=Q4_K     (12) off=  1062377984 bytes=   5308416
+  blk.12.attn_q.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=  1067686400 bytes=   5308416
+  blk.12.attn_v.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  1072994816 bytes=   1769472
+  blk.13.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1074764288 bytes=     12288
+  blk.13.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1074776576 bytes=  30965760
+  blk.13.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1105742336 bytes=  21233664
+  blk.14.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1126976000 bytes=   5308416
+  blk.14.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1132284416 bytes=   2654208
+  blk.14.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1134938624 bytes=     12288
+  blk.14.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1134950912 bytes=    884736
+  blk.14.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  1135835648 bytes=  23224320
+  blk.14.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1159059968 bytes=    835584
+  blk.14.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1159895552 bytes=      1024
+  blk.14.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1159896576 bytes=     69632
+  blk.14.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1159966208 bytes=    835584
+  blk.14.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1160801792 bytes=     12288
+  blk.14.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1160814080 bytes=    835584
+  blk.14.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1161649664 bytes=     12288
+  blk.14.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1161661952 bytes=    835584
+  blk.14.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1162497536 bytes=     12288
+  blk.14.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1162509824 bytes=    835584
+  blk.14.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1163345408 bytes=       384
+  blk.14.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1163345792 bytes=    165888
+  blk.14.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1163511680 bytes=    497664
+  blk.14.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1164009344 bytes=    180224
+  blk.14.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1164189568 bytes=       384
+  blk.14.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1164189952 bytes=     12288
+  blk.14.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1164202240 bytes=   5308416
+  blk.15.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1169510656 bytes=     12288
+  blk.15.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1169522944 bytes=  30965760
+  blk.15.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1200488704 bytes=  21233664
+  blk.15.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1221722368 bytes=    835584
+  blk.15.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1222557952 bytes=      1024
+  blk.15.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1222558976 bytes=     69632
+  blk.15.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1222628608 bytes=    835584
+  blk.15.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1223464192 bytes=     12288
+  blk.15.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1223476480 bytes=    835584
+  blk.15.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1224312064 bytes=     12288
+  blk.15.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1224324352 bytes=    835584
+  blk.15.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1225159936 bytes=     12288
+  blk.15.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1225172224 bytes=    835584
+  blk.16.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1226007808 bytes=   5308416
+  blk.16.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1231316224 bytes=   2654208
+  blk.16.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1233970432 bytes=     12288
+  blk.16.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1233982720 bytes=    884736
+  blk.16.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  1234867456 bytes=  15925248
+  blk.16.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1250792704 bytes=    835584
+  blk.16.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1251628288 bytes=      1024
+  blk.16.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1251629312 bytes=     69632
+  blk.16.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1251698944 bytes=    835584
+  blk.16.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1252534528 bytes=     12288
+  blk.16.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1252546816 bytes=    835584
+  blk.16.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1253382400 bytes=     12288
+  blk.16.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1253394688 bytes=    835584
+  blk.16.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1254230272 bytes=     12288
+  blk.16.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1254242560 bytes=    835584
+  blk.16.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1255078144 bytes=       384
+  blk.16.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1255078528 bytes=    165888
+  blk.16.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1255244416 bytes=    497664
+  blk.16.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1255742080 bytes=    180224
+  blk.16.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1255922304 bytes=       384
+  blk.16.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1255922688 bytes=     12288
+  blk.16.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1255934976 bytes=   5308416
+  blk.17.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1261243392 bytes=     12288
+  blk.17.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1261255680 bytes=  30965760
+  blk.17.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1292221440 bytes=  21233664
+  blk.17.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1313455104 bytes=    835584
+  blk.17.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1314290688 bytes=      1024
+  blk.17.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1314291712 bytes=     69632
+  blk.17.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1314361344 bytes=    835584
+  blk.17.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1315196928 bytes=     12288
+  blk.17.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1315209216 bytes=    835584
+  blk.17.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1316044800 bytes=     12288
+  blk.17.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1316057088 bytes=    835584
+  blk.17.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1316892672 bytes=     12288
+  blk.17.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1316904960 bytes=    835584
+  blk.18.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1317740544 bytes=   5308416
+  blk.18.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1323048960 bytes=   2654208
+  blk.18.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1325703168 bytes=     12288
+  blk.18.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1325715456 bytes=    884736
+  blk.18.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  1326600192 bytes=  15925248
+  blk.18.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1342525440 bytes=    835584
+  blk.18.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1343361024 bytes=      1024
+  blk.18.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1343362048 bytes=     69632
+  blk.18.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1343431680 bytes=    835584
+  blk.18.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1344267264 bytes=     12288
+  blk.18.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1344279552 bytes=    835584
+  blk.18.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1345115136 bytes=     12288
+  blk.18.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1345127424 bytes=    835584
+  blk.18.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1345963008 bytes=     12288
+  blk.18.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1345975296 bytes=    835584
+  blk.18.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1346810880 bytes=       384
+  blk.18.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1346811264 bytes=    165888
+  blk.18.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1346977152 bytes=    497664
+  blk.18.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1347474816 bytes=    180224
+  blk.18.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1347655040 bytes=       384
+  blk.18.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1347655424 bytes=     12288
+  blk.18.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1347667712 bytes=   5308416
+  blk.19.attn_k.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  1352976128 bytes=   1769472
+  blk.19.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1354745600 bytes=     12288
+  blk.19.attn_output.weight                               dims=[3072, 3072]         type=Q4_K     (12) off=  1354757888 bytes=   5308416
+  blk.19.attn_q.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=  1360066304 bytes=   5308416
+  blk.19.attn_v.weight                                    dims=[3072, 1024]         type=Q6_K     (14) off=  1365374720 bytes=   2580480
+  blk.19.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1367955200 bytes=    835584
+  blk.19.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1368790784 bytes=      1024
+  blk.19.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1368791808 bytes=     69632
+  blk.19.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1368861440 bytes=    835584
+  blk.19.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1369697024 bytes=     12288
+  blk.19.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1369709312 bytes=    835584
+  blk.19.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1370544896 bytes=     12288
+  blk.19.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1370557184 bytes=    835584
+  blk.19.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1371392768 bytes=     12288
+  blk.19.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1371405056 bytes=    835584
+  blk.20.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1372240640 bytes=     12288
+  blk.20.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1372252928 bytes=  30965760
+  blk.20.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1403218688 bytes=  21233664
+  blk.20.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1424452352 bytes=    835584
+  blk.20.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1425287936 bytes=      1024
+  blk.20.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1425288960 bytes=     69632
+  blk.20.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1425358592 bytes=    835584
+  blk.20.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1426194176 bytes=     12288
+  blk.20.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1426206464 bytes=    835584
+  blk.20.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1427042048 bytes=     12288
+  blk.20.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1427054336 bytes=    835584
+  blk.20.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1427889920 bytes=     12288
+  blk.20.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1427902208 bytes=    835584
+  blk.21.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1428737792 bytes=   5308416
+  blk.21.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1434046208 bytes=   2654208
+  blk.21.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1436700416 bytes=     12288
+  blk.21.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1436712704 bytes=    884736
+  blk.21.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  1437597440 bytes=  15925248
+  blk.21.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1453522688 bytes=    835584
+  blk.21.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1454358272 bytes=      1024
+  blk.21.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1454359296 bytes=     69632
+  blk.21.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1454428928 bytes=    835584
+  blk.21.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1455264512 bytes=     12288
+  blk.21.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1455276800 bytes=    835584
+  blk.21.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1456112384 bytes=     12288
+  blk.21.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1456124672 bytes=    835584
+  blk.21.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1456960256 bytes=     12288
+  blk.21.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1456972544 bytes=    835584
+  blk.21.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1457808128 bytes=       384
+  blk.21.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1457808512 bytes=    165888
+  blk.21.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1457974400 bytes=    497664
+  blk.21.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1458472064 bytes=    180224
+  blk.21.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1458652288 bytes=       384
+  blk.21.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1458652672 bytes=     12288
+  blk.21.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1458664960 bytes=   5308416
+  blk.22.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1463973376 bytes=     12288
+  blk.22.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1463985664 bytes=  30965760
+  blk.22.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1494951424 bytes=  21233664
+  blk.22.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1516185088 bytes=    835584
+  blk.22.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1517020672 bytes=      1024
+  blk.22.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1517021696 bytes=     69632
+  blk.22.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1517091328 bytes=    835584
+  blk.22.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1517926912 bytes=     12288
+  blk.22.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1517939200 bytes=    835584
+  blk.22.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1518774784 bytes=     12288
+  blk.22.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1518787072 bytes=    835584
+  blk.22.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1519622656 bytes=     12288
+  blk.22.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1519634944 bytes=    835584
+  blk.23.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1520470528 bytes=   5308416
+  blk.23.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1525778944 bytes=   2654208
+  blk.23.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1528433152 bytes=     12288
+  blk.23.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1528445440 bytes=    884736
+  blk.23.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  1529330176 bytes=  15925248
+  blk.23.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1545255424 bytes=    835584
+  blk.23.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1546091008 bytes=      1024
+  blk.23.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1546092032 bytes=     69632
+  blk.23.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1546161664 bytes=    835584
+  blk.23.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1546997248 bytes=     12288
+  blk.23.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1547009536 bytes=    835584
+  blk.23.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1547845120 bytes=     12288
+  blk.23.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1547857408 bytes=    835584
+  blk.23.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1548692992 bytes=     12288
+  blk.23.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1548705280 bytes=    835584
+  blk.23.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1549540864 bytes=       384
+  blk.23.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1549541248 bytes=    165888
+  blk.23.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1549707136 bytes=    497664
+  blk.23.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1550204800 bytes=    180224
+  blk.23.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1550385024 bytes=       384
+  blk.23.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1550385408 bytes=     12288
+  blk.23.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1550397696 bytes=   5308416
+  blk.24.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1555706112 bytes=     12288
+  blk.24.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1555718400 bytes=  30965760
+  blk.24.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1586684160 bytes=  21233664
+  blk.24.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1607917824 bytes=    835584
+  blk.24.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1608753408 bytes=      1024
+  blk.24.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1608754432 bytes=     69632
+  blk.24.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1608824064 bytes=    835584
+  blk.24.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1609659648 bytes=     12288
+  blk.24.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1609671936 bytes=    835584
+  blk.24.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1610507520 bytes=     12288
+  blk.24.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1610519808 bytes=    835584
+  blk.24.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1611355392 bytes=     12288
+  blk.24.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1611367680 bytes=    835584
+  blk.25.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1612203264 bytes=   5308416
+  blk.25.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1617511680 bytes=   2654208
+  blk.25.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1620165888 bytes=     12288
+  blk.25.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1620178176 bytes=    884736
+  blk.25.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  1621062912 bytes=  23224320
+  blk.25.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1644287232 bytes=    835584
+  blk.25.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1645122816 bytes=      1024
+  blk.25.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1645123840 bytes=     69632
+  blk.25.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1645193472 bytes=    835584
+  blk.25.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1646029056 bytes=     12288
+  blk.25.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1646041344 bytes=    835584
+  blk.25.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1646876928 bytes=     12288
+  blk.25.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1646889216 bytes=    835584
+  blk.25.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1647724800 bytes=     12288
+  blk.25.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1647737088 bytes=    835584
+  blk.25.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1648572672 bytes=       384
+  blk.25.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1648573056 bytes=    165888
+  blk.25.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1648738944 bytes=    497664
+  blk.25.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1649236608 bytes=    180224
+  blk.25.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1649416832 bytes=       384
+  blk.25.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1649417216 bytes=     12288
+  blk.25.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1649429504 bytes=   5308416
+  blk.26.attn_k.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  1654737920 bytes=   1769472
+  blk.26.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1656507392 bytes=     12288
+  blk.26.attn_output.weight                               dims=[3072, 3072]         type=Q4_K     (12) off=  1656519680 bytes=   5308416
+  blk.26.attn_q.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=  1661828096 bytes=   5308416
+  blk.26.attn_v.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  1667136512 bytes=   1769472
+  blk.26.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1668905984 bytes=    835584
+  blk.26.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1669741568 bytes=      1024
+  blk.26.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1669742592 bytes=     69632
+  blk.26.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1669812224 bytes=    835584
+  blk.26.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1670647808 bytes=     12288
+  blk.26.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1670660096 bytes=    835584
+  blk.26.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1671495680 bytes=     12288
+  blk.26.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1671507968 bytes=    835584
+  blk.26.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1672343552 bytes=     12288
+  blk.26.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1672355840 bytes=    835584
+  blk.27.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1673191424 bytes=     12288
+  blk.27.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1673203712 bytes=  30965760
+  blk.27.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1704169472 bytes=  21233664
+  blk.27.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1725403136 bytes=    835584
+  blk.27.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1726238720 bytes=      1024
+  blk.27.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1726239744 bytes=     69632
+  blk.27.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1726309376 bytes=    835584
+  blk.27.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1727144960 bytes=     12288
+  blk.27.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1727157248 bytes=    835584
+  blk.27.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1727992832 bytes=     12288
+  blk.27.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1728005120 bytes=    835584
+  blk.27.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1728840704 bytes=     12288
+  blk.27.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1728852992 bytes=    835584
+  blk.28.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1729688576 bytes=   5308416
+  blk.28.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1734996992 bytes=   2654208
+  blk.28.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1737651200 bytes=     12288
+  blk.28.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1737663488 bytes=    884736
+  blk.28.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  1738548224 bytes=  15925248
+  blk.28.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1754473472 bytes=    835584
+  blk.28.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1755309056 bytes=      1024
+  blk.28.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1755310080 bytes=     69632
+  blk.28.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1755379712 bytes=    835584
+  blk.28.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1756215296 bytes=     12288
+  blk.28.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1756227584 bytes=    835584
+  blk.28.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1757063168 bytes=     12288
+  blk.28.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1757075456 bytes=    835584
+  blk.28.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1757911040 bytes=     12288
+  blk.28.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1757923328 bytes=    835584
+  blk.28.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1758758912 bytes=       384
+  blk.28.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1758759296 bytes=    165888
+  blk.28.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1758925184 bytes=    497664
+  blk.28.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1759422848 bytes=    180224
+  blk.28.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1759603072 bytes=       384
+  blk.28.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1759603456 bytes=     12288
+  blk.28.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1759615744 bytes=   5308416
+  blk.29.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1764924160 bytes=     12288
+  blk.29.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1764936448 bytes=  30965760
+  blk.29.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1795902208 bytes=  21233664
+  blk.29.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1817135872 bytes=    835584
+  blk.29.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1817971456 bytes=      1024
+  blk.29.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1817972480 bytes=     69632
+  blk.29.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1818042112 bytes=    835584
+  blk.29.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1818877696 bytes=     12288
+  blk.29.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1818889984 bytes=    835584
+  blk.29.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1819725568 bytes=     12288
+  blk.29.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1819737856 bytes=    835584
+  blk.29.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1820573440 bytes=     12288
+  blk.29.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1820585728 bytes=    835584
+  blk.30.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1821421312 bytes=   5308416
+  blk.30.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1826729728 bytes=   2654208
+  blk.30.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1829383936 bytes=     12288
+  blk.30.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1829396224 bytes=    884736
+  blk.30.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  1830280960 bytes=  23224320
+  blk.30.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1853505280 bytes=    835584
+  blk.30.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1854340864 bytes=      1024
+  blk.30.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1854341888 bytes=     69632
+  blk.30.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1854411520 bytes=    835584
+  blk.30.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1855247104 bytes=     12288
+  blk.30.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1855259392 bytes=    835584
+  blk.30.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1856094976 bytes=     12288
+  blk.30.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1856107264 bytes=    835584
+  blk.30.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1856942848 bytes=     12288
+  blk.30.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1856955136 bytes=    835584
+  blk.30.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1857790720 bytes=       384
+  blk.30.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1857791104 bytes=    165888
+  blk.30.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1857956992 bytes=    497664
+  blk.30.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1858454656 bytes=    180224
+  blk.30.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1858634880 bytes=       384
+  blk.30.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1858635264 bytes=     12288
+  blk.30.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1858647552 bytes=   5308416
+  blk.31.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1863955968 bytes=     12288
+  blk.31.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1863968256 bytes=  30965760
+  blk.31.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  1894934016 bytes=  21233664
+  blk.31.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1916167680 bytes=    835584
+  blk.31.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1917003264 bytes=      1024
+  blk.31.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1917004288 bytes=     69632
+  blk.31.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1917073920 bytes=    835584
+  blk.31.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1917909504 bytes=     12288
+  blk.31.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1917921792 bytes=    835584
+  blk.31.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1918757376 bytes=     12288
+  blk.31.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1918769664 bytes=    835584
+  blk.31.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1919605248 bytes=     12288
+  blk.31.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1919617536 bytes=    835584
+  blk.32.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  1920453120 bytes=   5308416
+  blk.32.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  1925761536 bytes=   2654208
+  blk.32.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1928415744 bytes=     12288
+  blk.32.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  1928428032 bytes=    884736
+  blk.32.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  1929312768 bytes=  15925248
+  blk.32.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1945238016 bytes=    835584
+  blk.32.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1946073600 bytes=      1024
+  blk.32.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1946074624 bytes=     69632
+  blk.32.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1946144256 bytes=    835584
+  blk.32.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1946979840 bytes=     12288
+  blk.32.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1946992128 bytes=    835584
+  blk.32.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1947827712 bytes=     12288
+  blk.32.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1947840000 bytes=    835584
+  blk.32.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1948675584 bytes=     12288
+  blk.32.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1948687872 bytes=    835584
+  blk.32.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  1949523456 bytes=       384
+  blk.32.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  1949523840 bytes=    165888
+  blk.32.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  1949689728 bytes=    497664
+  blk.32.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  1950187392 bytes=    180224
+  blk.32.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  1950367616 bytes=       384
+  blk.32.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  1950368000 bytes=     12288
+  blk.32.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  1950380288 bytes=   5308416
+  blk.33.attn_k.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  1955688704 bytes=   1769472
+  blk.33.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1957458176 bytes=     12288
+  blk.33.attn_output.weight                               dims=[3072, 3072]         type=Q4_K     (12) off=  1957470464 bytes=   5308416
+  blk.33.attn_q.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=  1962778880 bytes=   5308416
+  blk.33.attn_v.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  1968087296 bytes=   1769472
+  blk.33.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  1969856768 bytes=    835584
+  blk.33.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  1970692352 bytes=      1024
+  blk.33.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  1970693376 bytes=     69632
+  blk.33.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  1970763008 bytes=    835584
+  blk.33.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  1971598592 bytes=     12288
+  blk.33.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1971610880 bytes=    835584
+  blk.33.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  1972446464 bytes=     12288
+  blk.33.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  1972458752 bytes=    835584
+  blk.33.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  1973294336 bytes=     12288
+  blk.33.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  1973306624 bytes=    835584
+  blk.34.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  1974142208 bytes=     12288
+  blk.34.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  1974154496 bytes=  30965760
+  blk.34.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2005120256 bytes=  21233664
+  blk.34.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2026353920 bytes=    835584
+  blk.34.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2027189504 bytes=      1024
+  blk.34.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2027190528 bytes=     69632
+  blk.34.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2027260160 bytes=    835584
+  blk.34.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2028095744 bytes=     12288
+  blk.34.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2028108032 bytes=    835584
+  blk.34.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2028943616 bytes=     12288
+  blk.34.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2028955904 bytes=    835584
+  blk.34.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2029791488 bytes=     12288
+  blk.34.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2029803776 bytes=    835584
+  blk.35.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2030639360 bytes=   5308416
+  blk.35.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2035947776 bytes=   2654208
+  blk.35.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2038601984 bytes=     12288
+  blk.35.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2038614272 bytes=    884736
+  blk.35.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  2039499008 bytes=  23224320
+  blk.35.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2062723328 bytes=    835584
+  blk.35.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2063558912 bytes=      1024
+  blk.35.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2063559936 bytes=     69632
+  blk.35.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2063629568 bytes=    835584
+  blk.35.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2064465152 bytes=     12288
+  blk.35.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2064477440 bytes=    835584
+  blk.35.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2065313024 bytes=     12288
+  blk.35.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2065325312 bytes=    835584
+  blk.35.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2066160896 bytes=     12288
+  blk.35.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2066173184 bytes=    835584
+  blk.35.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2067008768 bytes=       384
+  blk.35.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2067009152 bytes=    165888
+  blk.35.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2067175040 bytes=    497664
+  blk.35.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2067672704 bytes=    180224
+  blk.35.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2067852928 bytes=       384
+  blk.35.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2067853312 bytes=     12288
+  blk.35.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2067865600 bytes=   5308416
+  blk.36.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2073174016 bytes=     12288
+  blk.36.ffn_down.weight                                  dims=[12288, 3072]        type=Q4_K     (12) off=  2073186304 bytes=  21233664
+  blk.36.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2094419968 bytes=  21233664
+  blk.36.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2115653632 bytes=    835584
+  blk.36.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2116489216 bytes=      1024
+  blk.36.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2116490240 bytes=     69632
+  blk.36.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2116559872 bytes=    835584
+  blk.36.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2117395456 bytes=     12288
+  blk.36.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2117407744 bytes=    835584
+  blk.36.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2118243328 bytes=     12288
+  blk.36.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2118255616 bytes=    835584
+  blk.36.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2119091200 bytes=     12288
+  blk.36.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2119103488 bytes=    835584
+  blk.37.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2119939072 bytes=   5308416
+  blk.37.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2125247488 bytes=   2654208
+  blk.37.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2127901696 bytes=     12288
+  blk.37.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2127913984 bytes=    884736
+  blk.37.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  2128798720 bytes=  15925248
+  blk.37.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2144723968 bytes=    835584
+  blk.37.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2145559552 bytes=      1024
+  blk.37.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2145560576 bytes=     69632
+  blk.37.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2145630208 bytes=    835584
+  blk.37.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2146465792 bytes=     12288
+  blk.37.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2146478080 bytes=    835584
+  blk.37.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2147313664 bytes=     12288
+  blk.37.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2147325952 bytes=    835584
+  blk.37.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2148161536 bytes=     12288
+  blk.37.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2148173824 bytes=    835584
+  blk.37.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2149009408 bytes=       384
+  blk.37.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2149009792 bytes=    165888
+  blk.37.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2149175680 bytes=    497664
+  blk.37.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2149673344 bytes=    180224
+  blk.37.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2149853568 bytes=       384
+  blk.37.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2149853952 bytes=     12288
+  blk.37.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2149866240 bytes=   5308416
+  blk.38.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2155174656 bytes=     12288
+  blk.38.ffn_down.weight                                  dims=[12288, 3072]        type=Q4_K     (12) off=  2155186944 bytes=  21233664
+  blk.38.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2176420608 bytes=  21233664
+  blk.38.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2197654272 bytes=    835584
+  blk.38.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2198489856 bytes=      1024
+  blk.38.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2198490880 bytes=     69632
+  blk.38.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2198560512 bytes=    835584
+  blk.38.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2199396096 bytes=     12288
+  blk.38.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2199408384 bytes=    835584
+  blk.38.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2200243968 bytes=     12288
+  blk.38.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2200256256 bytes=    835584
+  blk.38.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2201091840 bytes=     12288
+  blk.38.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2201104128 bytes=    835584
+  blk.39.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2201939712 bytes=   5308416
+  blk.39.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2207248128 bytes=   2654208
+  blk.39.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2209902336 bytes=     12288
+  blk.39.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2209914624 bytes=    884736
+  blk.39.attn_v.weight                                    dims=[3072, 9216]         type=Q4_K     (12) off=  2210799360 bytes=  15925248
+  blk.39.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2226724608 bytes=    835584
+  blk.39.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2227560192 bytes=      1024
+  blk.39.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2227561216 bytes=     69632
+  blk.39.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2227630848 bytes=    835584
+  blk.39.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2228466432 bytes=     12288
+  blk.39.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2228478720 bytes=    835584
+  blk.39.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2229314304 bytes=     12288
+  blk.39.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2229326592 bytes=    835584
+  blk.39.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2230162176 bytes=     12288
+  blk.39.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2230174464 bytes=    835584
+  blk.39.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2231010048 bytes=       384
+  blk.39.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2231010432 bytes=    165888
+  blk.39.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2231176320 bytes=    497664
+  blk.39.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2231673984 bytes=    180224
+  blk.39.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2231854208 bytes=       384
+  blk.39.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2231854592 bytes=     12288
+  blk.39.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2231866880 bytes=   5308416
+  blk.40.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2237175296 bytes=     12288
+  blk.40.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  2237187584 bytes=  30965760
+  blk.40.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2268153344 bytes=  21233664
+  blk.40.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2289387008 bytes=    835584
+  blk.40.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2290222592 bytes=      1024
+  blk.40.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2290223616 bytes=     69632
+  blk.40.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2290293248 bytes=    835584
+  blk.40.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2291128832 bytes=     12288
+  blk.40.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2291141120 bytes=    835584
+  blk.40.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2291976704 bytes=     12288
+  blk.40.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2291988992 bytes=    835584
+  blk.40.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2292824576 bytes=     12288
+  blk.40.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2292836864 bytes=    835584
+  blk.41.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2293672448 bytes=   5308416
+  blk.41.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2298980864 bytes=   2654208
+  blk.41.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2301635072 bytes=     12288
+  blk.41.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2301647360 bytes=    884736
+  blk.41.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  2302532096 bytes=  23224320
+  blk.41.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2325756416 bytes=    835584
+  blk.41.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2326592000 bytes=      1024
+  blk.41.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2326593024 bytes=     69632
+  blk.41.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2326662656 bytes=    835584
+  blk.41.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2327498240 bytes=     12288
+  blk.41.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2327510528 bytes=    835584
+  blk.41.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2328346112 bytes=     12288
+  blk.41.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2328358400 bytes=    835584
+  blk.41.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2329193984 bytes=     12288
+  blk.41.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2329206272 bytes=    835584
+  blk.41.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2330041856 bytes=       384
+  blk.41.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2330042240 bytes=    165888
+  blk.41.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2330208128 bytes=    497664
+  blk.41.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2330705792 bytes=    180224
+  blk.41.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2330886016 bytes=       384
+  blk.41.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2330886400 bytes=     12288
+  blk.41.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2330898688 bytes=   5308416
+  blk.42.attn_k.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  2336207104 bytes=   1769472
+  blk.42.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2337976576 bytes=     12288
+  blk.42.attn_output.weight                               dims=[3072, 3072]         type=Q4_K     (12) off=  2337988864 bytes=   5308416
+  blk.42.attn_q.weight                                    dims=[3072, 3072]         type=Q4_K     (12) off=  2343297280 bytes=   5308416
+  blk.42.attn_v.weight                                    dims=[3072, 1024]         type=Q4_K     (12) off=  2348605696 bytes=   1769472
+  blk.42.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2350375168 bytes=    835584
+  blk.42.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2351210752 bytes=      1024
+  blk.42.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2351211776 bytes=     69632
+  blk.42.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2351281408 bytes=    835584
+  blk.42.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2352116992 bytes=     12288
+  blk.42.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2352129280 bytes=    835584
+  blk.42.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2352964864 bytes=     12288
+  blk.42.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2352977152 bytes=    835584
+  blk.42.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2353812736 bytes=     12288
+  blk.42.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2353825024 bytes=    835584
+  blk.43.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2354660608 bytes=     12288
+  blk.43.ffn_down.weight                                  dims=[12288, 3072]        type=Q4_K     (12) off=  2354672896 bytes=  21233664
+  blk.43.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2375906560 bytes=  21233664
+  blk.43.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2397140224 bytes=    835584
+  blk.43.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2397975808 bytes=      1024
+  blk.43.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2397976832 bytes=     69632
+  blk.43.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2398046464 bytes=    835584
+  blk.43.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2398882048 bytes=     12288
+  blk.43.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2398894336 bytes=    835584
+  blk.43.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2399729920 bytes=     12288
+  blk.43.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2399742208 bytes=    835584
+  blk.43.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2400577792 bytes=     12288
+  blk.43.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2400590080 bytes=    835584
+  blk.44.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2401425664 bytes=   5308416
+  blk.44.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2406734080 bytes=   2654208
+  blk.44.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2409388288 bytes=     12288
+  blk.44.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2409400576 bytes=    884736
+  blk.44.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  2410285312 bytes=  23224320
+  blk.44.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2433509632 bytes=    835584
+  blk.44.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2434345216 bytes=      1024
+  blk.44.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2434346240 bytes=     69632
+  blk.44.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2434415872 bytes=    835584
+  blk.44.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2435251456 bytes=     12288
+  blk.44.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2435263744 bytes=    835584
+  blk.44.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2436099328 bytes=     12288
+  blk.44.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2436111616 bytes=    835584
+  blk.44.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2436947200 bytes=     12288
+  blk.44.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2436959488 bytes=    835584
+  blk.44.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2437795072 bytes=       384
+  blk.44.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2437795456 bytes=    165888
+  blk.44.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2437961344 bytes=    497664
+  blk.44.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2438459008 bytes=    180224
+  blk.44.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2438639232 bytes=       384
+  blk.44.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2438639616 bytes=     12288
+  blk.44.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2438651904 bytes=   5308416
+  blk.45.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2443960320 bytes=     12288
+  blk.45.ffn_down.weight                                  dims=[12288, 3072]        type=Q4_K     (12) off=  2443972608 bytes=  21233664
+  blk.45.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2465206272 bytes=  21233664
+  blk.45.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2486439936 bytes=    835584
+  blk.45.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2487275520 bytes=      1024
+  blk.45.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2487276544 bytes=     69632
+  blk.45.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2487346176 bytes=    835584
+  blk.45.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2488181760 bytes=     12288
+  blk.45.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2488194048 bytes=    835584
+  blk.45.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2489029632 bytes=     12288
+  blk.45.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2489041920 bytes=    835584
+  blk.45.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2489877504 bytes=     12288
+  blk.45.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2489889792 bytes=    835584
+  blk.46.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2490725376 bytes=   5308416
+  blk.46.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2496033792 bytes=   2654208
+  blk.46.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2498688000 bytes=     12288
+  blk.46.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2498700288 bytes=    884736
+  blk.46.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  2499585024 bytes=  23224320
+  blk.46.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2522809344 bytes=    835584
+  blk.46.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2523644928 bytes=      1024
+  blk.46.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2523645952 bytes=     69632
+  blk.46.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2523715584 bytes=    835584
+  blk.46.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2524551168 bytes=     12288
+  blk.46.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2524563456 bytes=    835584
+  blk.46.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2525399040 bytes=     12288
+  blk.46.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2525411328 bytes=    835584
+  blk.46.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2526246912 bytes=     12288
+  blk.46.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2526259200 bytes=    835584
+  blk.46.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2527094784 bytes=       384
+  blk.46.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2527095168 bytes=    165888
+  blk.46.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2527261056 bytes=    497664
+  blk.46.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2527758720 bytes=    180224
+  blk.46.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2527938944 bytes=       384
+  blk.46.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2527939328 bytes=     12288
+  blk.46.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2527951616 bytes=   5308416
+  blk.47.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2533260032 bytes=     12288
+  blk.47.ffn_down.weight                                  dims=[12288, 3072]        type=Q6_K     (14) off=  2533272320 bytes=  30965760
+  blk.47.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2564238080 bytes=  21233664
+  blk.47.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2585471744 bytes=    835584
+  blk.47.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2586307328 bytes=      1024
+  blk.47.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2586308352 bytes=     69632
+  blk.47.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2586377984 bytes=    835584
+  blk.47.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2587213568 bytes=     12288
+  blk.47.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2587225856 bytes=    835584
+  blk.47.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2588061440 bytes=     12288
+  blk.47.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2588073728 bytes=    835584
+  blk.47.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2588909312 bytes=     12288
+  blk.47.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2588921600 bytes=    835584
+  blk.48.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2589757184 bytes=   5308416
+  blk.48.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2595065600 bytes=   2654208
+  blk.48.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2597719808 bytes=     12288
+  blk.48.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2597732096 bytes=    884736
+  blk.48.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  2598616832 bytes=  23224320
+  blk.48.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2621841152 bytes=    835584
+  blk.48.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2622676736 bytes=      1024
+  blk.48.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2622677760 bytes=     69632
+  blk.48.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2622747392 bytes=    835584
+  blk.48.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2623582976 bytes=     12288
+  blk.48.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2623595264 bytes=    835584
+  blk.48.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2624430848 bytes=     12288
+  blk.48.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2624443136 bytes=    835584
+  blk.48.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2625278720 bytes=     12288
+  blk.48.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2625291008 bytes=    835584
+  blk.48.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2626126592 bytes=       384
+  blk.48.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2626126976 bytes=    165888
+  blk.48.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2626292864 bytes=    497664
+  blk.48.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2626790528 bytes=    180224
+  blk.48.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2626970752 bytes=       384
+  blk.48.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2626971136 bytes=     12288
+  blk.48.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2626983424 bytes=   5308416
+  blk.49.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2632291840 bytes=     12288
+  blk.49.ffn_down.weight                                  dims=[12288, 3072]        type=Q4_K     (12) off=  2632304128 bytes=  21233664
+  blk.49.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2653537792 bytes=  21233664
+  blk.49.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2674771456 bytes=    835584
+  blk.49.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2675607040 bytes=      1024
+  blk.49.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2675608064 bytes=     69632
+  blk.49.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2675677696 bytes=    835584
+  blk.49.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2676513280 bytes=     12288
+  blk.49.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2676525568 bytes=    835584
+  blk.49.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2677361152 bytes=     12288
+  blk.49.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2677373440 bytes=    835584
+  blk.49.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2678209024 bytes=     12288
+  blk.49.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2678221312 bytes=    835584
+  blk.50.attn_gate.weight                                 dims=[3072, 3072]         type=Q4_K     (12) off=  2679056896 bytes=   5308416
+  blk.50.attn_k.weight                                    dims=[3072, 1536]         type=Q4_K     (12) off=  2684365312 bytes=   2654208
+  blk.50.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2687019520 bytes=     12288
+  blk.50.attn_q.weight                                    dims=[3072, 512]          type=Q4_K     (12) off=  2687031808 bytes=    884736
+  blk.50.attn_v.weight                                    dims=[3072, 9216]         type=Q6_K     (14) off=  2687916544 bytes=  23224320
+  blk.50.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2711140864 bytes=    835584
+  blk.50.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2711976448 bytes=      1024
+  blk.50.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2711977472 bytes=     69632
+  blk.50.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2712047104 bytes=    835584
+  blk.50.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2712882688 bytes=     12288
+  blk.50.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2712894976 bytes=    835584
+  blk.50.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2713730560 bytes=     12288
+  blk.50.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2713742848 bytes=    835584
+  blk.50.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2714578432 bytes=     12288
+  blk.50.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2714590720 bytes=    835584
+  blk.50.ssm_a                                            dims=[96]                 type=F32      ( 0) off=  2715426304 bytes=       384
+  blk.50.ssm_alpha.weight                                 dims=[3072, 96]           type=Q4_K     (12) off=  2715426688 bytes=    165888
+  blk.50.ssm_beta.weight                                  dims=[3072, 288]          type=Q4_K     (12) off=  2715592576 bytes=    497664
+  blk.50.ssm_conv1d.weight                                dims=[4, 11264]           type=F32      ( 0) off=  2716090240 bytes=    180224
+  blk.50.ssm_dt.bias                                      dims=[96]                 type=F32      ( 0) off=  2716270464 bytes=       384
+  blk.50.ssm_norm.weight                                  dims=[3072]               type=F32      ( 0) off=  2716270848 bytes=     12288
+  blk.50.ssm_out.weight                                   dims=[3072, 3072]         type=Q4_K     (12) off=  2716283136 bytes=   5308416
+  blk.51.attn_norm.weight                                 dims=[3072]               type=F32      ( 0) off=  2721591552 bytes=     12288
+  blk.51.ffn_down.weight                                  dims=[12288, 3072]        type=Q4_K     (12) off=  2721603840 bytes=  21233664
+  blk.51.ffn_up.weight                                    dims=[3072, 12288]        type=Q4_K     (12) off=  2742837504 bytes=  21233664
+  blk.51.loop_adapter_down.weight                         dims=[3072, 256]          type=Q8_0     ( 8) off=  2764071168 bytes=    835584
+  blk.51.loop_adapter_gate.bias                           dims=[256]                type=F32      ( 0) off=  2764906752 bytes=      1024
+  blk.51.loop_adapter_gate.weight                         dims=[256, 256]           type=Q8_0     ( 8) off=  2764907776 bytes=     69632
+  blk.51.loop_adapter_up.weight                           dims=[256, 3072]          type=Q8_0     ( 8) off=  2764977408 bytes=    835584
+  blk.51.loop_beta.bias                                   dims=[3072]               type=F32      ( 0) off=  2765812992 bytes=     12288
+  blk.51.loop_beta.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2765825280 bytes=    835584
+  blk.51.loop_gamma.bias                                  dims=[3072]               type=F32      ( 0) off=  2766660864 bytes=     12288
+  blk.51.loop_gamma.weight                                dims=[256, 3072]          type=Q8_0     ( 8) off=  2766673152 bytes=    835584
+  blk.51.loop_gate.bias                                   dims=[3072]               type=F32      ( 0) off=  2767508736 bytes=     12288
+  blk.51.loop_gate.weight                                 dims=[256, 3072]          type=Q8_0     ( 8) off=  2767521024 bytes=    835584
+
+=== DTYPE SUMMARY ===
+  F32       :  306 tensors,      6624512 bytes (    6.62 MB)
+  Q8_0      :  235 tensors,    174985216 bytes (  174.99 MB)
+  Q4_K      :  201 tensors,   1425530880 bytes ( 1425.53 MB)
+  Q6_K      :   32 tensors,   1161216000 bytes ( 1161.22 MB)
+  TOTAL     :  774 tensors,   2768356608 bytes ( 2768.36 MB)

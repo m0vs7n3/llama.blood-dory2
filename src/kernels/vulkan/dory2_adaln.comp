@@ -1,0 +1,59 @@
+#version 450
+// Fused RMSNorm + optional AdaLN affine (scale * norm + beta) + optional (+ extra_x * extra_w).
+// Bindings: 0=x [n,E], 1=w_norm [E], 2=scale [E], 3=beta [E], 4=out [n,E], 5=extra_x [n,E], 6=extra_w [E]
+// Params p[0]=n, p[1]=E, p[2]=eps_bits, p[3]=flags (bit0: affine, bit1: +extra_x*extra_w)
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { float x[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { float x[]; } b3;
+layout(std430, set=0, binding=4) writeonly buffer B4 { float x[]; } b4;
+layout(std430, set=0, binding=5) readonly buffer B5 { float x[]; } b5;
+layout(std430, set=0, binding=6) readonly buffer B6 { float x[]; } b6;
+
+shared float red[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.p[0];
+    uint E = pc.p[1];
+    float eps = uintBitsToFloat(pc.p[2]);
+    uint flags = pc.p[3];
+    if (row >= n) return;
+
+    uint xo = pc.o[0] >> 2;
+    uint wo = pc.o[1] >> 2;
+    uint so = pc.o[2] >> 2;
+    uint bo = pc.o[3] >> 2;
+    uint oo = pc.o[4] >> 2;
+    uint exo = pc.o[5] >> 2;
+    uint ewo = pc.o[6] >> 2;
+
+    uint rbase = row * E;
+    float ss = 0.0;
+    for (uint i = tid; i < E; i += 256u) {
+        float v = b0.x[xo + rbase + i];
+        ss += v * v;
+    }
+    red[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] / float(E) + eps);
+    bool do_affine = (flags & 1u) != 0u;
+    bool do_extra = (flags & 2u) != 0u;
+    for (uint i = tid; i < E; i += 256u) {
+        float v = b0.x[xo + rbase + i] * inv * b1.x[wo + i];
+        if (do_affine) {
+            v = v * b2.x[so + i] + b3.x[bo + i];
+        }
+        if (do_extra) {
+            v += b5.x[exo + rbase + i] * b6.x[ewo + i];
+        }
+        b4.x[oo + rbase + i] = v;
+    }
+}

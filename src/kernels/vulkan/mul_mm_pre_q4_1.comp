@@ -1,0 +1,5 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#define KDEC dec_q4_1
+#include "inc/mul_mm_pre.inc"

@@ -1,0 +1,110 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Zero-barrier 8-subgroup `vec4`-per-lane Q8_0 NoPE causal GQA attention.
+//   local_size_x = 256 = 8 subgroups x 32 lanes (each lane owns 4 consecutive dims inside 1 u32!).
+// Bindings: 0=q [n, H*D], 1=kc (u32, 33 u32/head/tok), 2=vc (u32), 3=out [n, H*D], 4=positions [n]
+// Params: p[0]=n, p[1]=H, p[2]=G, p[3]=D (128), p[4]=cap, p[5]=scale_bits
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) writeonly buffer B3 { float x[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { uint x[]; } b4;
+
+shared float q_sh[128];
+shared float sm[8];
+shared float sz[8];
+shared float acc_sh[8 * 128];
+
+vec4 unpack_i8x4(uint word) {
+    return vec4(
+        float(int(word << 24u) >> 24),
+        float(int(word << 16u) >> 24),
+        float(int(word << 8u)  >> 24),
+        float(int(word)        >> 24)
+    );
+}
+
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint n = pc.p[0];
+    uint H = pc.p[1];
+    uint G = pc.p[2];
+    uint D = pc.p[3];
+    uint cap = pc.p[4];
+    float scale = uintBitsToFloat(pc.p[5]);
+    if (gid >= n * H || D != 128u) return;
+
+    uint row = gid / H;
+    uint h = gid % H;
+    uint g = h / (H / G);
+    uint qo = pc.o[0] >> 2;
+    uint kco = pc.o[1] >> 2;
+    uint vco = pc.o[2] >> 2;
+    uint oo = pc.o[3] >> 2;
+    uint po = pc.o[4] >> 2;
+
+    if (tid < 128u) q_sh[tid] = b0.x[qo + gid * 128u + tid] * scale;
+    barrier();
+
+    uint pos = b4.x[po + row];
+    uint d0 = lane * 4u;
+    vec4 qv = vec4(q_sh[d0], q_sh[d0+1u], q_sh[d0+2u], q_sh[d0+3u]);
+    uint gbase = g * cap * 33u;
+
+    float m_sg = -3.4e38;
+    float z_sg = 0.0;
+    vec4 acc = vec4(0.0);
+
+    for (uint j = sg; j <= pos; j += nsg) {
+        uint rec = gbase + j * 33u;
+        float ks = uintBitsToFloat(b1.w[kco + rec]);
+        vec4 kv = unpack_i8x4(b1.w[kco + rec + 1u + lane]) * ks;
+        float sc = subgroupAdd(dot(qv, kv));
+
+        float nm = max(m_sg, sc);
+        float alpha = (z_sg > 0.0) ? exp(m_sg - nm) : 0.0;
+        float wj = exp(sc - nm);
+        m_sg = nm;
+        z_sg = z_sg * alpha + wj;
+
+        float vs = uintBitsToFloat(b2.w[vco + rec]);
+        vec4 vv = unpack_i8x4(b2.w[vco + rec + 1u + lane]) * vs;
+        acc = acc * alpha + wj * vv;
+    }
+
+    if (lane == 0u) {
+        sm[sg] = m_sg;
+        sz[sg] = z_sg;
+    }
+    uint sbase = sg * 128u + d0;
+    acc_sh[sbase + 0u] = acc.x;
+    acc_sh[sbase + 1u] = acc.y;
+    acc_sh[sbase + 2u] = acc.z;
+    acc_sh[sbase + 3u] = acc.w;
+    barrier();
+
+    if (tid < 128u) {
+        float m_all = -3.4e38;
+        for (uint s = 0u; s < nsg; s++) {
+            if (sz[s] > 0.0) m_all = max(m_all, sm[s]);
+        }
+        float z_all = 0.0;
+        float a = 0.0;
+        for (uint s = 0u; s < nsg; s++) {
+            if (sz[s] > 0.0) {
+                float sc_s = exp(sm[s] - m_all);
+                z_all += sz[s] * sc_s;
+                a += acc_sh[s * 128u + tid] * sc_s;
+            }
+        }
+        b3.x[oo + gid * 128u + tid] = (z_all > 0.0) ? (a / z_all) : 0.0;
+    }
+}

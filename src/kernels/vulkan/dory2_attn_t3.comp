@@ -1,0 +1,276 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Zero-barrier 8-subgroup `vec4`-per-lane TurboQuant `turbo3` NoPE causal GQA attention.
+//   - local_size_x = 256 = 8 subgroups x 32 lanes (subgroup_size=32 on Apple M5 / NVIDIA / AMD).
+//   - Each lane owns 4 consecutive dims d0 = lane*4 .. lane*4+3 (exact head_dim=128).
+//   - ZERO barrier() calls inside ALL token loops! Every subgroup scans a strided share of
+//     cold blocks/tokens using subgroupAdd(), then ONE single merge + ONE inverse FWHT-128.
+// Bindings:
+//   0=q [n, H*128], 1=k_t3 (17 u32/head/tok), 2=v_t3 (13 u32/head/tok),
+//   3=pin_k (196*128 half/head), 4=pin_v (196*128 half/head), 5=box_k (n_blocks*256 half/head),
+//   6=out [n, H*128], 7=positions [n]
+// Params: p[0]=n, p[1]=H, p[2]=G, p[3]=cap, p[4]=n_blocks, p[5]=scale_bits, p[6]=flags (bit0: box_prune)
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { uint w[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { uint w[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { uint w[]; } b3;
+layout(std430, set=0, binding=4) readonly buffer B4 { uint w[]; } b4;
+layout(std430, set=0, binding=5) readonly buffer B5 { uint w[]; } b5;
+layout(std430, set=0, binding=6) writeonly buffer B6 { float x[]; } b6;
+layout(std430, set=0, binding=7) readonly buffer B7 { uint x[]; } b7;
+
+const float FWHT_SCALE = 0.08838834764831845;
+const float QJL_SCALE = 0.11077836568159505;
+const uint SEED_K = 0x9E3779B9u;
+const uint SEED_QJL = 0x85EBCA6Bu;
+const uint SEED_V = 0xC2B2AE35u;
+const uint PIN_CAP = 196u;
+const uint SINK_N = 4u;
+const uint WIN_N = 64u;
+const uint WIN_RING = 192u;
+
+#include "inc/dory2_sign_of.inc"
+
+const float C3[8] = float[8](-2.1519927, -1.3439093, -0.7560052, -0.2450942, 0.2450942, 0.7560052, 1.3439093, 2.1519927);
+
+float centroid3(uint idx) {
+    return C3[idx];
+}
+
+shared float tmp[128];
+shared float q_orig_sh[128];
+shared float q_rot_sh[128];
+shared float q_qjl_sh[128];
+shared float sm[8];
+shared float sz[8];
+shared float acc_pin_sh[8 * 128];
+shared float acc_rot_sh[8 * 128];
+
+void fwht128(uint tid) {
+    for (uint step = 1u; step < 128u; step <<= 1u) {
+        barrier();
+        if (tid < 128u) {
+            uint block = tid / (step * 2u);
+            uint idx = tid % (step * 2u);
+            if (idx < step) {
+                uint i0 = block * step * 2u + idx;
+                uint i1 = i0 + step;
+                float a = tmp[i0];
+                float b = tmp[i1];
+                tmp[i0] = a + b;
+                tmp[i1] = a - b;
+            }
+        }
+    }
+    barrier();
+    if (tid < 128u) tmp[tid] *= FWHT_SCALE;
+    barrier();
+}
+
+#include "inc/dory2_load_f16_4.inc"
+
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint n = pc.p[0];
+    uint H = pc.p[1];
+    uint G = pc.p[2];
+    uint cap = pc.p[3];
+    uint n_blocks = pc.p[4];
+    float scale = uintBitsToFloat(pc.p[5]);
+    uint flags = pc.p[6];
+    if (gid >= n * H) return;
+
+    uint row = gid / H;
+    uint h = gid % H;
+    uint g = h / (H / G);
+
+    uint qo = pc.o[0] >> 2;
+    uint kt3o = pc.o[1] >> 2;
+    uint vt3o = pc.o[2] >> 2;
+    uint pko = pc.o[3] >> 2;
+    uint pvo = pc.o[4] >> 2;
+    uint bxo = pc.o[5] >> 2;
+    uint oo = pc.o[6] >> 2;
+    uint po = pc.o[7] >> 2;
+
+    uint pos = b7.x[po + row];
+
+    // Precompute rotated query vectors ONCE across threads 0..127.
+    if (tid < 128u) {
+        float qv = b0.x[qo + gid * 128u + tid];
+        q_orig_sh[tid] = qv;
+        tmp[tid] = qv * sign_of(SEED_K, tid);
+    }
+    fwht128(tid);
+    if (tid < 128u) {
+        float qr = tmp[tid];
+        q_rot_sh[tid] = qr;
+        tmp[tid] = qr * sign_of(SEED_QJL, tid);
+    }
+    fwht128(tid);
+    if (tid < 128u) {
+        q_qjl_sh[tid] = tmp[tid];
+    }
+    barrier();
+
+    uint d0 = lane * 4u;
+    vec4 qo4 = vec4(q_orig_sh[d0], q_orig_sh[d0+1u], q_orig_sh[d0+2u], q_orig_sh[d0+3u]);
+    vec4 qr4 = vec4(q_rot_sh[d0],  q_rot_sh[d0+1u],  q_rot_sh[d0+2u],  q_rot_sh[d0+3u]);
+    vec4 qq4 = vec4(q_qjl_sh[d0],  q_qjl_sh[d0+1u],  q_qjl_sh[d0+2u],  q_qjl_sh[d0+3u]);
+
+    uint wword = lane >> 3;          // 0..3
+    uint wsh = (lane & 7u) * 4u;     // bit offset of our 4 consecutive dims inside uint
+
+    float m_sg = -3.4e38;
+    float z_sg = 0.0;
+    vec4 acc_pin = vec4(0.0);
+    vec4 acc_rot = vec4(0.0);
+
+    uint sink_end = min(SINK_N, pos + 1u);
+    uint win_start = (pos + 1u > WIN_N) ? (pos + 1u - WIN_N) : 0u;
+    if (win_start < sink_end) win_start = sink_end;
+
+    // 1. Subgroup 0 scans exact FP16 sinks [0, sink_end) (zero barriers!)
+    if (sg == 0u) {
+        for (uint j = 0u; j < sink_end; j++) {
+            uint pword = pko + (g * PIN_CAP + j) * 64u;
+            vec4 kv = load_f16_4_pk(pword, lane);
+            float sc = subgroupAdd(dot(qo4, kv)) * scale;
+            float nm = max(m_sg, sc);
+            float alpha = (z_sg > 0.0) ? exp(m_sg - nm) : 0.0;
+            float wj = exp(sc - nm);
+            m_sg = nm;
+            z_sg = z_sg * alpha + wj;
+            uint vpword = pvo + (g * PIN_CAP + j) * 64u;
+            acc_pin = acc_pin * alpha + wj * load_f16_4_pv(vpword, lane);
+            acc_rot *= alpha;
+        }
+    }
+
+    // 2. All subgroups share exact FP16 recent window [win_start, pos] (zero barriers!)
+    for (uint j = win_start + sg; j <= pos; j += nsg) {
+        uint slot = SINK_N + (j % WIN_RING);
+        uint pword = pko + (g * PIN_CAP + slot) * 64u;
+        vec4 kv = load_f16_4_pk(pword, lane);
+        float sc = subgroupAdd(dot(qo4, kv)) * scale;
+        float nm = max(m_sg, sc);
+        float alpha = (z_sg > 0.0) ? exp(m_sg - nm) : 0.0;
+        float wj = exp(sc - nm);
+        m_sg = nm;
+        z_sg = z_sg * alpha + wj;
+        uint vpword = pvo + (g * PIN_CAP + slot) * 64u;
+        acc_pin = acc_pin * alpha + wj * load_f16_4_pv(vpword, lane);
+        acc_rot *= alpha;
+    }
+
+    // 3. All subgroups scan cold compressed `turbo3` blocks [sink_end, win_start) (zero barriers!)
+    bool use_box = ((flags & 1u) != 0u) && (pos >= 2048u);
+    uint first_blk = sink_end >> 5;
+    uint last_blk = (win_start > sink_end) ? ((win_start - 1u) >> 5) : 0u;
+    if (win_start > sink_end) {
+        for (uint blk = first_blk + sg; blk <= last_blk; blk += nsg) {
+            uint j0 = max(blk << 5, sink_end);
+            uint j1 = min((blk + 1u) << 5, win_start);
+            if (use_box && (j0 == (blk << 5)) && (j1 == ((blk + 1u) << 5))) {
+                uint bbase = bxo + (g * n_blocks + blk) * 128u;
+                vec4 mn = load_f16_4_bx(bbase, lane);
+                vec4 mx = load_f16_4_bx(bbase + 64u, lane);
+                vec4 ubv = max(qo4 * mn, qo4 * mx);
+                float ub = subgroupAdd(ubv.x + ubv.y + ubv.z + ubv.w) * scale;
+                if (ub < m_sg - 14.0) continue;
+            }
+            for (uint j = j0; j < j1; j++) {
+                uint krec = kt3o + (g * cap + j) * 17u;
+                uint n0 = (b1.w[krec + wword] >> wsh) & 0xFu;
+                uint n1 = (b1.w[krec + 4u + wword] >> wsh) & 0xFu;
+                uint n2 = (b1.w[krec + 8u + wword] >> wsh) & 0xFu;
+                uint nq = (b1.w[krec + 12u + wword] >> wsh) & 0xFu;
+                vec2 km = unpackHalf2x16(b1.w[krec + 16u]);
+                float qjl_s = QJL_SCALE * km.y;
+
+                vec4 kc = vec4(
+                    centroid3((n0 & 1u) | ((n1 & 1u) << 1) | ((n2 & 1u) << 2)),
+                    centroid3(((n0 >> 1) & 1u) | (((n1 >> 1) & 1u) << 1) | (((n2 >> 1) & 1u) << 2)),
+                    centroid3(((n0 >> 2) & 1u) | (((n1 >> 2) & 1u) << 1) | (((n2 >> 2) & 1u) << 2)),
+                    centroid3(((n0 >> 3) & 1u) | (((n1 >> 3) & 1u) << 1) | (((n2 >> 3) & 1u) << 2))
+                );
+                vec4 qs = vec4(
+                    ((nq & 1u) != 0u) ? 1.0 : -1.0,
+                    ((nq & 2u) != 0u) ? 1.0 : -1.0,
+                    ((nq & 4u) != 0u) ? 1.0 : -1.0,
+                    ((nq & 8u) != 0u) ? 1.0 : -1.0
+                );
+                float dpart = dot(qr4, km.x * kc) + dot(qq4, qjl_s * qs);
+                float sc = subgroupAdd(dpart) * scale;
+                float nm = max(m_sg, sc);
+                float alpha = (z_sg > 0.0) ? exp(m_sg - nm) : 0.0;
+                float wj = exp(sc - nm);
+                m_sg = nm;
+                z_sg = z_sg * alpha + wj;
+
+                uint vrec = vt3o + (g * cap + j) * 13u;
+                uint m0 = (b2.w[vrec + wword] >> wsh) & 0xFu;
+                uint m1 = (b2.w[vrec + 4u + wword] >> wsh) & 0xFu;
+                uint m2 = (b2.w[vrec + 8u + wword] >> wsh) & 0xFu;
+                float sv_tok = uintBitsToFloat(b2.w[vrec + 12u]);
+                vec4 vc = vec4(
+                    centroid3((m0 & 1u) | ((m1 & 1u) << 1) | ((m2 & 1u) << 2)),
+                    centroid3(((m0 >> 1) & 1u) | (((m1 >> 1) & 1u) << 1) | (((m2 >> 1) & 1u) << 2)),
+                    centroid3(((m0 >> 2) & 1u) | (((m1 >> 2) & 1u) << 1) | (((m2 >> 2) & 1u) << 2)),
+                    centroid3(((m0 >> 3) & 1u) | (((m1 >> 3) & 1u) << 1) | (((m2 >> 3) & 1u) << 2))
+                );
+                acc_pin *= alpha;
+                acc_rot = acc_rot * alpha + (wj * sv_tok) * vc;
+            }
+        }
+    }
+
+    // 4. Single final merge across the 8 subgroups
+    if (lane == 0u) {
+        sm[sg] = m_sg;
+        sz[sg] = z_sg;
+    }
+    uint sbase = sg * 128u + d0;
+    acc_pin_sh[sbase + 0u] = acc_pin.x;
+    acc_pin_sh[sbase + 1u] = acc_pin.y;
+    acc_pin_sh[sbase + 2u] = acc_pin.z;
+    acc_pin_sh[sbase + 3u] = acc_pin.w;
+    acc_rot_sh[sbase + 0u] = acc_rot.x;
+    acc_rot_sh[sbase + 1u] = acc_rot.y;
+    acc_rot_sh[sbase + 2u] = acc_rot.z;
+    acc_rot_sh[sbase + 3u] = acc_rot.w;
+    barrier();
+
+    float z_all = 0.0;
+    if (tid < 128u) {
+        float m_all = -3.4e38;
+        for (uint s = 0u; s < nsg; s++) {
+            if (sz[s] > 0.0) m_all = max(m_all, sm[s]);
+        }
+        float ap = 0.0;
+        float ar = 0.0;
+        for (uint s = 0u; s < nsg; s++) {
+            if (sz[s] > 0.0) {
+                float sc_s = exp(sm[s] - m_all);
+                z_all += sz[s] * sc_s;
+                ap += acc_pin_sh[s * 128u + tid] * sc_s;
+                ar += acc_rot_sh[s * 128u + tid] * sc_s;
+            }
+        }
+        acc_pin_sh[tid] = ap;
+        tmp[tid] = ar;
+    }
+    fwht128(tid);
+    if (tid < 128u) {
+        float inv_v = tmp[tid] * sign_of(SEED_V, tid);
+        b6.x[oo + gid * 128u + tid] = (z_all > 0.0) ? ((acc_pin_sh[tid] + inv_v) / z_all) : 0.0;
+    }
+}

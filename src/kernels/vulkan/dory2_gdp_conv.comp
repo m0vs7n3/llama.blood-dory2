@@ -1,0 +1,79 @@
+#version 450
+// Fused [v0, k0, q0] concat + causal depthwise conv1d (d_conv=4) + SiLU + conv state update.
+// Supports optional contiguous speculative snapshots (when gy == 1 && snap_layers > 0) and
+// multi-agent batched step (when gy > 1: a = gl_WorkGroupID.y, n == 1, snap_layers = gdp_layers).
+// Bindings: 0=v0 [n,m_vd], 1=k0 [n,m_kd], 2=q0 [n,kd], 3=conv_w [4,cd], 4=conv_state [cd,3], 5=conv_out [n,cd]
+// Params: p[0]=n, p[1]=m_vd | (snap_layers << 16), p[2]=m_kd, p[3]=kd
+layout(push_constant, std430) uniform PC { uint c[5]; uint p[10]; uint o[8]; } pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set=0, binding=0) readonly buffer B0 { float x[]; } b0;
+layout(std430, set=0, binding=1) readonly buffer B1 { float x[]; } b1;
+layout(std430, set=0, binding=2) readonly buffer B2 { float x[]; } b2;
+layout(std430, set=0, binding=3) readonly buffer B3 { float x[]; } b3;
+layout(std430, set=0, binding=4) buffer B4 { float x[]; } b4;
+layout(std430, set=0, binding=5) writeonly buffer B5 { float x[]; } b5;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    uint a = gl_WorkGroupID.y;
+    uint gy = gl_NumWorkGroups.y;
+    uint n = pc.p[0];
+    uint m_vd = pc.p[1] & 0xFFFFu;
+    uint snap_layers = pc.p[1] >> 16u;
+    uint m_kd = pc.p[2];
+    uint kd = pc.p[3];
+    uint cd = m_vd + m_kd + kd;
+    if (ch >= cd) return;
+
+    uint vo = pc.o[0] >> 2;
+    uint ko = pc.o[1] >> 2;
+    uint qo = pc.o[2] >> 2;
+    uint wo = pc.o[3] >> 2;
+    uint so = pc.o[4] >> 2;
+    uint oo = pc.o[5] >> 2;
+
+    bool agent_mode = (gy > 1u);
+    if (agent_mode) {
+        vo += a * m_vd;
+        ko += a * m_kd;
+        qo += a * kd;
+        oo += a * cd;
+        so += a * snap_layers * cd * 3u;
+    }
+
+    float w0 = b3.x[wo + ch * 4u + 0u];
+    float w1 = b3.x[wo + ch * 4u + 1u];
+    float w2 = b3.x[wo + ch * 4u + 2u];
+    float w3 = b3.x[wo + ch * 4u + 3u];
+
+    float s0 = b4.x[so + ch * 3u + 0u];
+    float s1 = b4.x[so + ch * 3u + 1u];
+    float s2 = b4.x[so + ch * 3u + 2u];
+
+    uint snap_stride = snap_layers * cd * 3u;
+    for (uint t = 0u; t < n; t++) {
+        float xt;
+        if (ch < m_vd) {
+            xt = b0.x[vo + t * m_vd + ch];
+        } else if (ch < m_vd + m_kd) {
+            xt = b1.x[ko + t * m_kd + (ch - m_vd)];
+        } else {
+            xt = b2.x[qo + t * kd + (ch - m_vd - m_kd)];
+        }
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + xt * w3;
+        b5.x[oo + t * cd + ch] = acc / (1.0 + exp(-acc));
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+        if (!agent_mode && snap_layers > 0u) {
+            uint dst = so + (1u + t) * snap_stride + ch * 3u;
+            b4.x[dst + 0u] = s0;
+            b4.x[dst + 1u] = s1;
+            b4.x[dst + 2u] = s2;
+        }
+    }
+
+    b4.x[so + ch * 3u + 0u] = s0;
+    b4.x[so + ch * 3u + 1u] = s1;
+    b4.x[so + ch * 3u + 2u] = s2;
+}
