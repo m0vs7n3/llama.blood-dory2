@@ -363,16 +363,12 @@ def norm_body(s):
 def check_duplicates_and_blocks(repo):
     def emit_groups(groups, kind):
         ordered = sorted(groups.values(), key=lambda it: (-len(it), -len({p for _, p, _, _, _ in it})))
-        for items in ordered[:5]:
+        for items in ordered:
             first = items[0]; paths = sorted({p for _, p, _, _, _ in items})
             names = ", ".join("%s@%s:%d" % (n, p, l) for n, p, l, _, _ in items[:4])
             more = " (+%d more)" % (len(items) - 4) if len(items) > 4 else ""
             repo.add("CODE", "duplicate_function", first[3], first[4],
                 "%d distinct duplicate normalized %s bodies across %d files (%s%s)" % (len(items), kind, len(paths), names, more), "", "low")
-        if len(ordered) > 5:
-            n = sum(len(x) for x in ordered[5:]); first = ordered[5][0]
-            repo.add("CODE", "duplicate_function", first[3], first[4],
-                "%d further duplicate-function groups (%d bodies) omitted from this summary" % (len(ordered) - 5, n), "", "low")
     py_keys = defaultdict(list)
     for p in repo.files:
         if not p.endswith(".py") or is_vendor(p): continue
@@ -435,17 +431,11 @@ def check_duplicates_and_blocks(repo):
         g = groups.setdefault(sig, {"n": 0, "rep": uniq_occ[0], "first": uniq_occ[:4], "max": len(uniq_occ), "count": len(uniq_occ)})
         g["n"] += 1; g["max"] = max(g["max"], len(uniq_occ))
     ordered = sorted(groups.values(), key=lambda g: (-g["max"], -g["n"]))
-    for g in ordered[:5]:
+    for g in ordered:
         locs = ", ".join("%s:%d" % x for x in g["first"])
         repo.add("CODE", "repeated_block", g["rep"][0], g["rep"][1],
             "%d distinct 5-line normalized blocks repeated %dx (e.g. %s%s)" % (g["n"], g["max"], locs,
             " ..." if g["count"] > 4 else ""), g["rep"][0], "low")
-    if len(ordered) > 5:
-        rest = ordered[5:]
-        rem_paths = sorted({p for g in rest for p, _ in g["first"]})
-        repo.add("CODE", "repeated_block", "(summary)", 0,
-            "%d further repeated-block groups (%d distinct blocks) omitted from this summary (e.g. %s)" % (
-                len(rest), sum(g["n"] for g in rest), ", ".join(rem_paths[:6]) + (" ..." if len(rem_paths) > 6 else "")), "", "low")
 def check_unused(repo):
     corpus = {}
     for p in repo.files:

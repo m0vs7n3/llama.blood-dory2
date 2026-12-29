@@ -189,8 +189,12 @@ pub fn Lfm3Stream.push(mut st: Lfm3Stream, text: str) -> Vec<Ev> {
                 lfs_block(mut st, block, mut out, mut evs)
                 continue
             }
-            st.call_buf.push(st.buf.clone())
-            st.buf = ""
+            let keep = lfs_suffix_prefix(st.buf, LF_TOOL_CLOSE)
+            let cut = st.buf.len() - keep
+            if cut > 0 {
+                st.call_buf.push(st.buf[0..cut].clone())
+                st.buf = st.buf[cut..].clone()
+            }
             break
         }
         if lfs_find(st.buf, LF_TOOL_OPEN) is .Some(at) {
@@ -230,6 +234,7 @@ pub fn Lfm3Stream.finish(mut st: Lfm3Stream) -> Vec<Ev> {
     } else {
         if st.in_call {
             let block = st.call_buf.clone()
+            if !st.buf.is_empty() { block.push(st.buf.clone()); st.buf = "" }
             st.in_call = false
             st.call_buf = ""
             lfs_block(mut st, block, mut out, mut evs)

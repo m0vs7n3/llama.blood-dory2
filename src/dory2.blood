@@ -1272,9 +1272,10 @@ pub fn Dory2Graph.save_pin_snap(gr: Dory2Graph) needs { GpuSys } fails { GpuErro
 pub fn Dory2Graph.restore_pin_snap_keep(gr: Dory2Graph, keep_sinks_through: u32) needs { GpuSys } fails { GpuError } {
     if gr.kv_quant == DORY2_KV_T3 && gr.spec_slots > 0u32 {
         let keep_n: u64 = std.num.min(keep_sinks_through.to_u64() + 1u64, 4u64)
+        if keep_n >= 4u64 { return }
         let head_stride = DORY2_T3_PIN_CAP * 128u64 * 2u64
         let keep_bytes = keep_n * 128u64 * 2u64
-        let rest_bytes = head_stride - keep_bytes
+        let rest_bytes = (4u64 - keep_n) * 128u64 * 2u64
         let g_u = gr.config.kv_heads.to_u64()
         let kvl = gr.kv_layers.to_u64()
         for s in 0u64..kvl {

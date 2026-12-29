@@ -1884,6 +1884,7 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
     if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
     if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
     if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+    bc_dev_unref(d);
     free(c);
     return r == VK_SUCCESS ? 0 : -1;
 }
@@ -1965,6 +1966,7 @@ int32_t bc_cb_drop(uint64_t cb) {
     if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
     if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
     if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+    bc_dev_unref(d);
     free(c);
     return 0;
 }

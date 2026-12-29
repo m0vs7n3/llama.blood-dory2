@@ -108,9 +108,116 @@ scanner LOC budget"). Fixable code duplicates are not allowlisted.
 - expiry: 2027-06-30
 - rule: repeated_block
 
-## Repeated block summary bucket
-- path: (summary)
-- reason: Remaining repeated 5-line structural blocks across Blood/C/Vulkan shaders beyond the top-5 groups (34 groups, 42 distinct blocks); cannot be hidden under a single source file allowlist entry.
+## server/dory2.blood
+- reason: Short 5-line Blood engine/route/config boilerplate mirroring server/engine.blood and server/lfm3.blood (separate module handlers).
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## server/kvstore.blood
+- reason: Chunked BLAKE3 streaming digest loop intentionally mirrored in bcpp.dory2_buf_digest and bcpp.lfm3_kv to avoid cross-package coupling.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## server/kvstore_tests.blood
+- reason: Repeated 5-line test fixture assertion setup across KV cache unit tests.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/chat_lfm3.blood
+- reason: Repeated 5-line JSON object-property rendering loop across LFM3 and Dory2 XML tool-call encoders.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/d1.blood
+- reason: Inherited d1-2B parser/readout module boilerplate kept intact to avoid feature/test loss.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/dory2.blood
+- reason: Single-module Dory2 GGUF lookup, checkpoint load/save, and CLI boilerplate (Blood has no imports).
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/dory2_agents.blood
+- reason: Short 5-line CLI flag/setup boilerplate mirroring src/lfm3.blood and src/lfm3_agents.blood.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/matmul_dec.metal
+- reason: Structural 5-line Metal decode kernel threadgroup/loop preamble across quant variants.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/matmul_pre.metal
+- reason: Structural 5-line Metal prefill kernel threadgroup/loop preamble across quant variants.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/d1_attn.comp
+- reason: Structural 5-line GLSL preamble/reduction boilerplate across attention and norm shaders.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/dory2_attn_agents.comp
+- reason: Structural 5-line GLSL attention buffer/index setup shared with q8/t3 attention kernels.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/dory2_attn_q8.comp
+- reason: Structural 5-line GLSL head/warp reduction boilerplate shared with turbo3 attention kernels.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/dory2_attn_t3.comp
+- reason: Structural 5-line GLSL FWHT/centroid helper declaration shared by turbo3 KV/attention kernels.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/dory2_attn_t3_pre.comp
+- reason: Structural 5-line GLSL turbo3 prefill reduction boilerplate repeated across loop stages.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/mul_mm_dec_q4_K_r1.comp
+- reason: Structural 5-line GLSL quant decode accumulator epilogue across q4_K/q6_K/q8_0 r1 kernels.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/kernels/vulkan/mul_mm_dec_q4_K_r8.comp
+- reason: Structural 5-line GLSL quant decode preamble across q4_K/q6_K/q8_0 r8 kernels.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## src/vulkan_bridge.c
+- reason: Command-buffer descriptor-pool/fence/command-pool teardown sequence shared by bc_cb_wait, bc_cb_drop, and bc_release.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## tests/check_chat.py
+- reason: Short 5-line CLI subprocess/JSON harness boilerplate across inherited check_*.py scripts.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## tests/check_lfm3_chat_oracle.py
+- reason: Short 5-line LFM3 oracle runner boilerplate across check_lfm3_*.py scripts.
 - owner: m0vs7n3
 - expiry: 2027-06-30
 - rule: repeated_block
