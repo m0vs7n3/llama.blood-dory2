@@ -138,10 +138,26 @@ def main():
     report["overall_token_match_pct"] = round(overall, 2)
     report["exact_prompts"] = exact_prompts
     report["total_prompts"] = total_prompts
+    prev_exact = None
+    prev_tok_pct = None
+    if os.path.exists(OUT_FILE):
+        try:
+            prev = json.load(open(OUT_FILE))
+            prev_exact = prev.get("exact_prompts")
+            prev_tok_pct = prev.get("overall_token_match_pct")
+        except (OSError, ValueError):
+            pass
     with open(OUT_FILE, "w") as f:
         json.dump(report, f, indent=2)
     print(f"\nOVERALL: {match_tok}/{total_tok} ({overall:.2f}%), exact prompts={exact_prompts}/{total_prompts}")
     print(f"Saved to {OUT_FILE}")
+    if prev_exact is not None and prev_tok_pct is not None:
+        if exact_prompts < prev_exact or report["overall_token_match_pct"] < prev_tok_pct:
+            print(f"REGRESSION: exact {prev_exact} -> {exact_prompts}, token match {prev_tok_pct:.2f}% -> {report['overall_token_match_pct']:.2f}%", file=sys.stderr)
+            return 1
+    if total_prompts == 0 or exact_prompts < total_prompts:
+        return 1
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -455,11 +455,11 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         if (!bc_choose_queue(pds[i], NULL, &q)) continue;
         int rank;
         switch (p.deviceType) {
-            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: rank = 0; break;
-            case VK_PHYSICAL_DEVICE_TYPE_CPU: rank = 1; break;
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: rank = 0; break;
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: rank = 1; break;
             case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: rank = 2; break;
             case VK_PHYSICAL_DEVICE_TYPE_OTHER: rank = 3; break;
-            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: rank = 4; break;
+            case VK_PHYSICAL_DEVICE_TYPE_CPU: rank = 4; break;
             default: rank = 5; break;
         }
         if (rank < best_rank) { best_rank = rank; best = (int)i; best_q = q; }
@@ -510,6 +510,10 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         if (sg.subgroupSize) subgroup_size = sg.subgroupSize;
         if (has_ext_host_mem && hprops.minImportedHostPointerAlignment)
             ext_host_align = hprops.minImportedHostPointerAlignment;
+    }
+    if (subgroup_size != 32) {
+        g_vi.DestroyInstance(inst, NULL);
+        return bc_fail("unsupported Vulkan subgroupSize (expected 32)");
     }
 
     float prio = 1.0f;
@@ -793,6 +797,9 @@ int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
 static int32_t bc_try_import_host_mmap(bc_dev *d, void *m, size_t map_len, size_t file_len, bc_buf **out) {
     if (!d->has_ext_host_mem || !d->GetMemoryHostPointerPropertiesEXT) return -1;
     uint64_t align = d->ext_host_align ? d->ext_host_align : (uint64_t)getpagesize();
+    if (align == 0 || (align & (align - 1)) != 0) return -1;
+    if (file_len > SIZE_MAX - 8 || map_len < file_len + 8) return -1;
+    if (d->max_buffer < 8 || (uint64_t)map_len > d->max_buffer) return -1;
     if (((uintptr_t)m & (align - 1)) != 0 || (map_len & (align - 1)) != 0) return -1;
     VkMemoryHostPointerPropertiesEXT hp = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
@@ -816,6 +823,10 @@ static int32_t bc_try_import_host_mmap(bc_dev *d, void *m, size_t map_len, size_
     if (r != VK_SUCCESS) return -1;
     VkMemoryRequirements req;
     d->vk.GetBufferMemoryRequirements(d->dev, vkbuf, &req);
+    if (req.size > (VkDeviceSize)map_len || (req.alignment && ((uintptr_t)m & (req.alignment - 1)) != 0)) {
+        d->vk.DestroyBuffer(d->dev, vkbuf, NULL);
+        return -1;
+    }
     uint32_t valid = req.memoryTypeBits & hp.memoryTypeBits;
     uint32_t mt = UINT32_MAX;
     for (uint32_t i = 0; i < d->mem.memoryTypeCount; i++) {
@@ -924,6 +935,10 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
     }
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     close(fd);
+    if (off != file_len) {
+        bc_release(bc_handle(b));
+        return bc_fail("short read while mapping model file");
+    }
     bc_flush_buf(b, 0, file_len);
     *out_buf = bc_handle(b);
     *out_file_len = (uint64_t)file_len;
@@ -1616,6 +1631,7 @@ static int32_t bc_cb_begin_impl(uint64_t queue, uint64_t *out_cb, uint64_t *out_
         free(c); free(e);
         return bc_fail_vk(r, "vkBeginCommandBuffer");
     }
+    c->dev = bc_dev_ref(d);
     c->begun = 1;
     c->start_ns = bc_now_ns();
     c->begin_ns = c->start_ns;
@@ -1772,7 +1788,10 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
         infos[i].buffer = b->vkbuf;
         infos[i].offset = aoff;
         uint64_t avail = b->alloc_len - aoff;
-        infos[i].range = (d->max_buffer && avail > d->max_buffer) ? d->max_buffer : avail;
+        if (d->max_buffer && avail > d->max_buffer) {
+            return bc_fail("buffer binding exceeds maxStorageBufferRange");
+        }
+        infos[i].range = avail;
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = set;
         writes[i].dstBinding = idx;
@@ -1964,13 +1983,14 @@ void bc_release(uint64_t h) {
         case BC_BUF: {
             bc_buf *b = p;
             bc_dev *d = b->dev;
-            if (b->host_mmap) {
-                munmap(b->host_mmap, b->host_mmap_len);
-            } else if (b->map) {
+            if (!b->host_mmap && b->map) {
                 d->vk.UnmapMemory(d->dev, b->mem);
             }
-            if (b->mem) d->vk.FreeMemory(d->dev, b->mem, NULL);
             if (b->vkbuf) d->vk.DestroyBuffer(d->dev, b->vkbuf, NULL);
+            if (b->mem) d->vk.FreeMemory(d->dev, b->mem, NULL);
+            if (b->host_mmap) {
+                munmap(b->host_mmap, b->host_mmap_len);
+            }
             atomic_fetch_sub(&d->allocated, b->len);
             bc_dev_unref(d);
             free(b);
@@ -2000,6 +2020,7 @@ void bc_release(uint64_t h) {
             if (c->fence) d->vk.DestroyFence(d->dev, c->fence, NULL);
             if (c->cmd) d->vk.FreeCommandBuffers(d->dev, c->cmd_pool, 1, &c->cmd);
             if (c->cmd_pool) d->vk.DestroyCommandPool(d->dev, c->cmd_pool, NULL);
+            bc_dev_unref(d);
             free(c);
             return;
         }

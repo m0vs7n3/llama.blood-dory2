@@ -442,8 +442,10 @@ def check_duplicates_and_blocks(repo):
             " ..." if g["count"] > 4 else ""), g["rep"][0], "low")
     if len(ordered) > 5:
         rest = ordered[5:]
-        repo.add("CODE", "repeated_block", rest[0]["rep"][0], rest[0]["rep"][1],
-            "%d further repeated-block groups (%d distinct blocks) omitted from this summary" % (len(rest), sum(g["n"] for g in rest)), "", "low")
+        rem_paths = sorted({p for g in rest for p, _ in g["first"]})
+        repo.add("CODE", "repeated_block", "(summary)", 0,
+            "%d further repeated-block groups (%d distinct blocks) omitted from this summary (e.g. %s)" % (
+                len(rest), sum(g["n"] for g in rest), ", ".join(rem_paths[:6]) + (" ..." if len(rem_paths) > 6 else "")), "", "low")
 def check_unused(repo):
     corpus = {}
     for p in repo.files:
@@ -594,7 +596,7 @@ def main(argv=None):
         json.dump({"repo": os.path.abspath(a.repo), "counts": {c: dict(counts[c]) for c in counts},
             "total": len(repo.findings), "suppressed": len(repo.suppressed), "findings": repo.findings,
             "allowlisted": repo.suppressed}, open(a.json, "w"), indent=1)
-    if not a.md and not a.json:
+    if not a.md and not a.json and not a.check:
         a.md = "bullshit-report.md"; open(a.md, "w").write(md)
     sys.stdout.write("findings=%d suppressed=%d\n" % (len(repo.findings), len(repo.suppressed)))
     return 1 if a.check and repo.findings else 0

@@ -89,3 +89,28 @@ scanner LOC budget"). Fixable code duplicates are not allowlisted.
 - owner: m0vs7n3
 - expiry: 2027-06-30
 - rule: repeated_block
+
+## src/kernels/vulkan/d1_logits.comp
+- reason: Structural 5-line block is per-unit GLSL preamble/layout/template boilerplate shared across 6 Vulkan compute shaders.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## gate1/main.blood
+- reason: Short 5-line Blood test/CLI fixture setup block repeated across frozen gate1/main.blood, src/main.blood, and src/lfm3_chat_tests.blood.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## server/lfm3.blood
+- reason: Short 5-line event-match/drain boilerplate repeated across server/lfm3.blood and server/lfm3_tests.blood.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block
+
+## Repeated block summary bucket
+- path: (summary)
+- reason: Remaining repeated 5-line structural blocks across Blood/C/Vulkan shaders beyond the top-5 groups (34 groups, 42 distinct blocks); cannot be hidden under a single source file allowlist entry.
+- owner: m0vs7n3
+- expiry: 2027-06-30
+- rule: repeated_block

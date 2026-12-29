@@ -66,7 +66,7 @@ python3 tools/inspect_dory2_gguf.py models/Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf 
 ./bcpp dory2 models/Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf \
   --chat --no-think --prompt "Name three rivers." -n 128 \
   --loops 4 --kv-mode last-loop --kv-quant turbo3 \
-  --kv-cache-dir .tmp/dory2-cache --ctx 8192 --json
+  --cache-dir .tmp/dory2-cache --ctx 8192 --json
 
 # Up to 8 agents sharing one prefix
 ./bcpp dory2-agents models/Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf \

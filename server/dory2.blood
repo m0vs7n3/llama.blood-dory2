@@ -79,8 +79,8 @@ pub fn Dory2Engine.open(path: str, ctx: u32, no_think: bool, loops: u32, kv_mode
     let kvq = d2s_kv_quant(kv_quant_s)?
     let most = std.num.min(ctx, m.meta.context_length)
     let file_len = m.file_len
-    let head_digest = std.hash.blake3(m.head.view_of())
-    let model_id = bcpp.dory2_model_id(head_digest, file_len)
+    let file_digest = bcpp.dory2_buf_digest(m.buf, file_len)?
+    let model_id = bcpp.dory2_model_id(file_digest, file_len)
     let gr = bcpp.Dory2Graph.open_shared(g, m.buf, m.meta, most, use_loops, use_last, kvq, kv_box_prune, 0u32)?
     gr.set_eog(tok.eog)
     gr.set_persist(true)
@@ -91,7 +91,7 @@ pub fn Dory2Engine.open(path: str, ctx: u32, no_think: bool, loops: u32, kv_mode
     Dory2Engine {
         host: Host {
             tok: move tok, style: bcpp.ChatStyle.ChatMl, model: model_name(path), no_think: no_think,
-            ctx: most, widest: widest, backend: Backend.Lfm3,
+            ctx: most, widest: widest, backend: Backend.Dory2,
         },
         gens: [], steps: 1, boot: std.perf.now_ns(),
         loops: use_loops, last_loop: use_last, kv_quant_name: qname, kv_quant: kvq,
@@ -367,12 +367,18 @@ pub layer ServerDory2(state: std.sync.Shared<std.sync.Mutex<Dory2Engine>>, acces
         std.sync.Shared.with_mutex(state, { mut en => d2s_answer(mut en, meta, req, created) })
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
-        let step = std.sync.Shared.with_mutex(state, { mut en => en.pull(flight.raw(), mut out) })
-        if step == http.PullStep.Wait { wake.wake() }
+        let (step, busy) = std.sync.Shared.with_mutex(state, { mut en =>
+            let s = en.pull(flight.raw(), mut out)
+            let b = en.other_running(flight.raw())
+            (s, b)
+        })
+        if step == http.PullStep.Done { wake.wake() }
+        else if step == http.PullStep.Wait && !busy { wake.wake() }
         step
     }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         std.sync.Shared.with_mutex(state, { mut en => en.drop(meta.request_id) })
+        wake.wake()
     }
 }
 
@@ -381,7 +387,10 @@ pub fn serve_dory2(model: str, ctx: u32, no_think: bool, port: u16, origins: Vec
     let mode_s = if en.last_loop { "last_loop" } else { "per_loop" }
     let about = "${en.host.model}, context ${en.host.ctx}, dory2 k=${en.loops} $mode_s kv=${en.kv_quant_name} (${en.kv_bytes} B)"
     let state = std.sync.Shared.new_mutex<Dory2Engine>(move en)
-    defer std.sync.Shared.release_mutex<Dory2Engine>(move state)
+    defer {
+        std.sync.Shared.with_mutex(state, { mut e => e.gr.release() })
+        std.sync.Shared.release_mutex<Dory2Engine>(move state)
+    }
     let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { stop.close() ?? () }
     let (srv, h) = http.BoundServer.bind(http.ServerConfig { port: port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?

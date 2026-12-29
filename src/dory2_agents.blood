@@ -87,8 +87,8 @@ pub fn dory2_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs }
     if P + tail_cap > ctx { ctx = P + tail_cap }
 
     let n_vocab = m.meta.config.n_vocab
-    let head_digest = std.hash.blake3(m.head.view_of())
-    let model_id = dory2_model_id(head_digest, m.file_len)
+    let file_digest = dory2_buf_digest(m.buf, m.file_len)?
+    let model_id = dory2_model_id(file_digest, m.file_len)
     let shared_w = m.buf
     let mt = m.meta
     let c = mt.config

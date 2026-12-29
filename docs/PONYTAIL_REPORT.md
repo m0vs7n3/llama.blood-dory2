@@ -3,8 +3,8 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `4415d66`; final source-polish commit `5034db6` (later
-  docs/CI-only commits do not change source counts).
+  W0 reference commit `4415d66`; post-fix snapshot on branch `polish/B2`
+  (shader templating in `0f99646` plus Dory2/Vulkan/server/scanner fixes).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
   `.sh` files plus `Makefile` and `CMakeLists.txt`, excluding generated,
@@ -12,9 +12,9 @@
   `src/vulkan/vulkan.h`, `docs/blood-ref/`, `docs/upstream/`, `bench/results/`,
   `tests/expected/`, `tests/prompts/`, `models/`, `build/`, `.blood/`).
 - Scanner scope: the mandated truth/hygiene gate `tools/bullshit_scan.py`
-  (601 LOC, 1 file) is counted separately. The primary table below is
-  product/tooling source at the source-polish commit excluding that audit tool;
-  the scanner-inclusive row shows the complete final tree for transparency.
+  (603 LOC, 1 file) is counted separately. The primary table below is
+  product/tooling source excluding that audit tool; the scanner-inclusive row
+  shows the complete final tree for transparency.
 - Duplicate/dead/documentation scan: git-tracked files at the same commits. Its
   code LOC metric excludes `.inc` templates while the canonical count includes
   them (this repository has 905 `.inc` LOC); duplicate block counts cover the
@@ -51,9 +51,9 @@ PY
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 47,560 LOC | 40,354 LOC |
-| Hand-written LOC incl. scanner (223 files, final tree) | 47,560 LOC | 40,955 LOC (13.89% saved — misses -15% target by 529 LOC) |
-| Source files | 199 | 222 |
+| Hand-written LOC | 47,560 LOC | 39,816 LOC |
+| Hand-written LOC incl. scanner (228 files, final tree) | 47,560 LOC | 40,419 LOC (15.01% saved — 7 LOC below -15% target) |
+| Source files | 199 | 227 |
 | README lines | 220 lines | 135 lines |
 | All Markdown lines | 2,225 lines | 2,726 lines |
 | Duplicate function groups / raw repeated-body lines | 70 / 3,124 | 32 / 164 |
@@ -62,11 +62,10 @@ PY
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.4 percent | 4.1 percent |
 
-Saved 7,206 LOC (15.15% of baseline), 72 LOC below the target. Status:
-**PASS** under the product-source scope (narrow 72-LOC margin). Including the
-mandated 601-LOC audit scanner, the final tree is 40,955 LOC (13.89% saved),
-529 LOC above the target — **the 15 percent target is missed when the scanner
-is counted**.
+Saved 7,744 LOC (16.28% of baseline), 610 LOC below the target. Status:
+**PASS** under the product-source scope. Including the mandated 603-LOC audit
+scanner, the final tree is 40,419 LOC (15.01% saved), 7 LOC below the target —
+**passes -15% narrowly even when the scanner is counted**.
 
 Verification evidence retained: 15/15 Blood unit tests (`lfm3`/`d1`), 7/7 LFM3
 server tests, 56/60 oracle prompts exact, 32/32 agent parity tokens exact, 6/6
@@ -80,9 +79,9 @@ and `README.md`).
   parity harness.
 - `src/d1.blood`: 2,356 -> 2,347 LOC — inherited d1-2B parser/readouts, kept
   intact to avoid feature or fixture loss.
-- `src/vulkan_bridge.c`: 2,013 -> 2,013 LOC — Vulkan FFI/pipeline/dispatch state
+- `src/vulkan_bridge.c`: 2,013 -> 2,034 LOC — Vulkan FFI/pipeline/dispatch state
   and generated SPIR-V inclusion in one translation unit.
-- `src/dory2.blood`: 1,755 -> 1,755 LOC — single Blood module for Dory2 loader,
+- `src/dory2.blood`: 1,755 -> 1,781 LOC — single Blood module for Dory2 loader,
   conditioning, graph, KV, checkpoint cache and CLI (Blood has no imports).
 - `src/lfm3.blood`: 1,323 -> 1,313 LOC — retained LFM3 graph/template path.
 

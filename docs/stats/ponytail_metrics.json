@@ -4,28 +4,28 @@
   "provenance": {
     "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
     "w0_commit": "4415d66",
-    "final_source_commit": "2b0318b",
+    "final_source_commit": "polish/B2",
     "measured_on": "2026-12-29",
     "w0_loc": 47560,
     "target_reduction_pct": 15,
     "inc_template_loc": 905,
-    "loc_scope": "product and tooling source at final_source_commit, excluding the mandated audit scanner tools/bullshit_scan.py",
-    "scanner_loc_excluded": 601
+    "loc_scope": "product and tooling source on polish/B2, excluding the mandated audit scanner tools/bullshit_scan.py",
+    "scanner_loc_excluded": 603
   },
   "loc": {
     "w0": 47560,
-    "final": 40354,
-    "saved": 7206,
-    "saved_pct": 15.15,
+    "final": 39816,
+    "saved": 7744,
+    "saved_pct": 16.28,
     "target_15pct_loc": 40426,
-    "below_target_loc": 72,
+    "below_target_loc": 610,
     "files_w0": 199,
-    "files_final": 222,
-    "final_including_scanner_loc": 40955,
-    "files_final_including_scanner": 223,
-    "saved_including_scanner_loc": 6605,
-    "saved_including_scanner_pct": 13.89,
-    "gap_above_target_loc_including_scanner": 529
+    "files_final": 227,
+    "final_including_scanner_loc": 40419,
+    "files_final_including_scanner": 228,
+    "saved_including_scanner_loc": 7141,
+    "saved_including_scanner_pct": 15.01,
+    "below_target_loc_including_scanner": 7
   },
   "docs": {
     "readme_lines_w0": 220,
@@ -65,12 +65,12 @@
     {
       "path": "src/vulkan_bridge.c",
       "w0": 2013,
-      "final": 2013
+      "final": 2034
     },
     {
       "path": "src/dory2.blood",
       "w0": 1755,
-      "final": 1755
+      "final": 1781
     },
     {
       "path": "src/lfm3.blood",

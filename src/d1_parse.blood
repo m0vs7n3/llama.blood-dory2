@@ -228,7 +228,7 @@ pub fn d1_parse_number(raw: str, context: str, have_unit: bool, unit: str) -> Op
     // Attached suffix k/m/b/bn (only beside currency or a counted context).
     if mut_core.len() > 1 {
       let last = p_lower(mut_core.byte(mut_core.len() - 1))
-      if last == 107u8 || last == 109u8 || last == 98u8 {
+      if last == 107u8 || last == 109u8 || last == 98u8 || last == 110u8 {
         let tail = if mut_core.len() >= 2 && p_lower(mut_core.byte(mut_core.len() - 2)) == 98u8 && last == 110u8 { "bn" } else { mut_core[mut_core.len() - 1..mut_core.len()].clone() }
         let sc = p_scale(tail)
         if sc > 0.0 && (had_currency || p_has_counted(ctx)) {

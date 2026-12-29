@@ -215,18 +215,24 @@ pub fn parse_dory2_meta(head: [u8], file_len: u64) -> Dory2Meta fails { GpuError
     let ssm_n_group = d2_need_u32(head, "dory2.ssm.group_count")?
     let ssm_n_householder = d2_need_u32(head, "dory2.ssm.householder_count")?
 
+    if n_physical == 0 || n_embd == 0 || n_ff == 0 || heads == 0 || kv_heads == 0 || head_dim == 0 || context_length == 0 || default_loops == 0 || max_loops == 0 || ssm_d_inner == 0 || ssm_dt_rank == 0 || ssm_n_group == 0 {
+        fail GpuError { message: "Dory 2.0 metadata contains zero dimension or count" }
+    }
+    if heads % kv_heads != 0 {
+        fail GpuError { message: "Dory 2.0 attention heads ($heads) must be divisible by kv_heads ($kv_heads)" }
+    }
     if n_input + n_recurrent + n_output != n_physical || pattern.len() != n_physical.to_u64() {
         fail GpuError { message: "Dory 2.0 layer counts do not match layer_pattern" }
     }
     if cache_mode != "per_loop" && cache_mode != "last_loop" {
         fail GpuError { message: "invalid dory2.recurrent_kv_cache_mode: $cache_mode" }
     }
-    if ssm_d_conv != 4 || ssm_n_householder == 0 || ssm_n_householder > 8 || ssm_d_state > 64 || (ssm_d_inner / ssm_dt_rank) > 32 {
+    if ssm_d_conv != 4 || ssm_n_householder == 0 || ssm_n_householder > 8 || ssm_d_state != 64 || (ssm_d_inner % ssm_dt_rank) != 0 || (ssm_d_inner / ssm_dt_rank) != 32 {
         fail GpuError { message: "unsupported Dory 2.0 GDP dimensions" }
     }
 
     let token_embd = d2_need_tensor(index, refs, "token_embd.weight")?
-    if !d2_weight_ok(token_embd.ggml_type) || token_embd.n_in != n_embd {
+    if !d2_weight_ok(token_embd.ggml_type) || token_embd.ggml_type == 3u32 || token_embd.n_in != n_embd {
         fail GpuError { message: "bad token_embd.weight" }
     }
     let n_vocab = token_embd.n_out
@@ -526,7 +532,7 @@ pub struct Dory2Graph {
     priv p_attn_q8: Pipe
     priv p_kv_store_t3: Pipe
     priv p_attn_t3: Pipe
-    priv p_attn_t3_pre: Pipe
+    priv p_attn_t3_pre: Option<Pipe>
     priv cond_buf: Buf
     priv kv_k: Buf
     priv kv_v: Buf
@@ -606,7 +612,11 @@ pub fn Dory2Graph.open_shared(g: Gpu, w: Buf, mt: Dory2Meta, max_ctx: u32, n_loo
     let p_attn_q8 = g.pipeline("dory2_attn_q8", z5)?
     let p_kv_store_t3 = g.pipeline("dory2_kv_store_t3", z5)?
     let p_attn_t3 = g.pipeline("dory2_attn_t3", z5)?
-    let p_attn_t3_pre = g.pipeline("dory2_attn_t3_pre", z5)?
+    let p_attn_t3_pre: Option<Pipe> = if kv_quant == DORY2_KV_T3 {
+        .Some(g.pipeline("dory2_attn_t3_pre", z5)?)
+    } else {
+        .None
+    }
 
     // Virtual layer expansion & exact cache slot mapping
     let kv_slot_map: Vec<u32> = []
@@ -986,7 +996,8 @@ priv fn Dory2Graph.enc_layer(gr: Dory2Graph, enc: Enc, il: u32, p: u32, cur_buf:
             enc.dispatch([c.kv_heads, 1u32, 1u32], [128u32, 1u32, 1u32])?
             enc.barrier()?
             if n >= 2u32 && (c.heads / c.kv_heads) <= 4u32 {
-                enc.pipe(gr.p_attn_t3_pre)?
+                if gr.p_attn_t3_pre is .Some(p) { enc.pipe(p)? }
+                else { fail GpuError { message: "dory2_attn_t3_pre pipeline missing" } }
                 enc.buf(0, gr.q, 0)?
                 enc.buf(1, gr.t3_k, ko)?
                 enc.buf(2, gr.t3_v, vo)?
@@ -1258,10 +1269,21 @@ pub fn Dory2Graph.save_pin_snap(gr: Dory2Graph) needs { GpuSys } fails { GpuErro
     }
 }
 
-pub fn Dory2Graph.restore_pin_snap(gr: Dory2Graph) needs { GpuSys } fails { GpuError } {
+pub fn Dory2Graph.restore_pin_snap_keep(gr: Dory2Graph, keep_sinks_through: u32) needs { GpuSys } fails { GpuError } {
     if gr.kv_quant == DORY2_KV_T3 && gr.spec_slots > 0u32 {
-        gr.t3_pin_k.copy_from(0, gr.t3_pin_snap_k, 0, gr.t3_pin_bytes)?
-        gr.t3_pin_v.copy_from(0, gr.t3_pin_snap_v, 0, gr.t3_pin_bytes)?
+        let keep_n: u64 = std.num.min(keep_sinks_through.to_u64() + 1u64, 4u64)
+        let head_stride = DORY2_T3_PIN_CAP * 128u64 * 2u64
+        let keep_bytes = keep_n * 128u64 * 2u64
+        let rest_bytes = head_stride - keep_bytes
+        let g_u = gr.config.kv_heads.to_u64()
+        let kvl = gr.kv_layers.to_u64()
+        for s in 0u64..kvl {
+            for g in 0u64..g_u {
+                let off = (s * g_u + g) * head_stride + keep_bytes
+                gr.t3_pin_k.copy_from(off, gr.t3_pin_snap_k, off, rest_bytes)?
+                gr.t3_pin_v.copy_from(off, gr.t3_pin_snap_v, off, rest_bytes)?
+            }
+        }
     }
 }
 
@@ -1573,6 +1595,9 @@ pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails 
     if spec_draft_loops > 0u32 && spec_draft_loops >= use_loops {
         fail GpuError { message: "--spec-draft-loops must be < --loops ($use_loops)" }
     }
+    if spec_draft_loops > 0u32 && kv_box_prune {
+        fail GpuError { message: "--spec-draft-loops cannot be combined with --kv-box-prune (rejected drafts would widen box bounds)" }
+    }
     let text = if have_prompt { prompt.clone() } else { read_file(file)? }
     let ids: Vec<u32> = if chat {
         let ptxt: str = ""
@@ -1588,8 +1613,8 @@ pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails 
     let use_ctx = if ctx < need_ctx { need_ctx } else { ctx }
     let n_vocab = m.meta.config.n_vocab
     let file_len = m.file_len
-    let head_digest = std.hash.blake3(m.head.view_of())
-    let model_id = dory2_model_id(head_digest, file_len)
+    let file_digest = dory2_buf_digest(m.buf, file_len)?
+    let model_id = dory2_model_id(file_digest, file_len)
     let use_spec = spec_draft_loops > 0u32
     let spec_slots: u32 = if use_spec { 8u32 } else { 0u32 }
     let shared_w = m.buf
@@ -1693,8 +1718,9 @@ pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails 
                 gr.restore_gdp_snap(accept_n)?
                 draft_gr.restore_gdp_snap(accept_n)?
                 if kv_quant == DORY2_KV_T3 && pos < 4u32 {
-                    gr.restore_pin_snap()?
-                    draft_gr.restore_pin_snap()?
+                    let keep_end = std.num.min(3u32, pos + accept_n)
+                    gr.restore_pin_snap_keep(keep_end)?
+                    draft_gr.restore_pin_snap_keep(keep_end)?
                 }
                 pos = pos + accept_n + 1u32
                 gr.pos = pos

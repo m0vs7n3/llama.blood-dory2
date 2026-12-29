@@ -28,6 +28,27 @@ pub fn dory2_model_id(file_digest: [u8; 32], file_len: u64) -> [u8; 32] {
     std.hash.blake3(b)
 }
 
+/// BLAKE3 digest of `len` bytes from the mapped model buffer `buf`, streamed in 16 MiB chunks.
+pub fn dory2_buf_digest(buf: Buf, len: u64) -> [u8; 32] needs { GpuSys } fails { GpuError } {
+    let h = std.hash.Blake3.new()
+    let chunk_max: u64 = 16_777_216
+    let chunk: Vec<u8> = Vec.filled(std.num.min(len, chunk_max), 0u8)
+    let off: u64 = 0
+    while off < len {
+        let take = std.num.min(chunk_max, len - off)
+        if take == chunk.len() {
+            buf.read(off, mut chunk)?
+            h.update(chunk)
+        } else {
+            let tail: Vec<u8> = Vec.filled(take, 0u8)
+            buf.read(off, mut tail)?
+            h.update(tail)
+        }
+        off += take
+    }
+    h.finish()
+}
+
 pub fn dory2_prefix_key(model_id: [u8; 32], n_loops: u32, last_loop: bool, kv_quant: u32, tokens: [u32]) -> [u8; 32] {
     let hdr: Vec<u8> = []
     for x in model_id { hdr.push(x) }

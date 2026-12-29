@@ -17,11 +17,18 @@ Dory2 loop/KV configuration. **That gate is not met.** The committed measured tr
 - k4 per-loop: 492/520 tokens (11/12 prompts exact).
 - k4 last-loop: 486/520 tokens (11/12 prompts exact).
 
-The mismatches are single-token near-ties or short-prefix differences. They are retained as
-measured; outputs, weights, prompts, and tie rules were not adjusted to hide them. Do not claim
-bit-exact or universal parity. Per-config details are in the committed manifests
+The mismatches are retained as measured; outputs, weights, prompts, and tie rules were not
+adjusted to hide them. Exact details of the 4 misses in `bench/results/dory2_m2_parity.json`:
+
+- `k1_last_loop` / `niah_2k`: prefix **8 of 15**, tok **8 of 15** (`bcpp_len=8`; first diff at index 8: oracle token `13`, `bcpp` stopped early).
+- `k2_last_loop` / `fact_1`: prefix **27 of 32**, tok **28 of 32** (`bcpp_len=32`; first diff at index 27: oracle `9269` vs `bcpp` `16507`).
+- `k4_per_loop` / `logic_1`: prefix **35 of 64**, tok **36 of 64** (`bcpp_len=64`; first diff at index 35: oracle `1584` vs `bcpp` `1319`).
+- `k4_last_loop` / `logic_2`: prefix **29 of 64**, tok **30 of 64** (`bcpp_len=64`; first diff at index 29: oracle `2100` vs `bcpp` `2460`).
+
+Do not claim bit-exact or universal parity. Per-config details are in the committed manifests
 `bench/results/dory2_oracle.json` (reference oracle) and `bench/results/dory2_m2_parity.json`
-(comparison results).
+(comparison results). `bench/verify_dory2_parity.py` now returns non-zero on regression or
+when `exact_prompts < total_prompts`.
 
 Reproduction (from the repo root, with the built `bcpp` binary and model present):
 
@@ -46,13 +53,12 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   `.blood/`). The exact counting command is in the provenance section of
   [PONYTAIL_REPORT](PONYTAIL_REPORT.md).
 - **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
-  47,560 LOC; the current tree is **40,354 LOC**. That saves **7,206 LOC (15.15%)**, which is
-  **72 LOC below** the -15% target of 40,426 LOC. It passes the product-source target only
-  narrowly.
-- **Full final tree including the mandated scanner:** `tools/bullshit_scan.py` is 601 LOC;
-  the complete source count is **40,955 LOC**. That saves **6,605 LOC (13.89%)**, which is
-  **529 LOC above** the 40,426 LOC target. **The -15% target is missed when the scanner is
-  counted.**
+  47,560 LOC; the current tree is **39,816 LOC** (227 files). That saves **7,744 LOC (16.28%)**,
+  which is **610 LOC below** the -15% target of 40,426 LOC.
+- **Full final tree including the mandated scanner:** `tools/bullshit_scan.py` is 603 LOC;
+  the complete source count is **40,419 LOC** (228 files). That saves **7,141 LOC (15.01%)**,
+  which is **7 LOC below** the 40,426 LOC target. It clears -15% narrowly even when the scanner
+  is counted.
 - **Pending shader work:** further shader LOC reductions are owned by the kernel-slimmer in
   a separate worktree; they are not included in these counts and no pending numbers are
   claimed here. This W2b change only deduplicated Python test helpers.

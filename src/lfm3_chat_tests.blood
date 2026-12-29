@@ -223,3 +223,33 @@ pub test "lfm3 parser classifies prefilled thinking" {
     let plain = lfm3_parse_reply_from("Hello!", false)
     assert plain.thinking == "" && plain.content == "Hello!"
 }
+
+pub test "dory2 chat encodes without BOS, renders XML tools, groups tool responses, and honors thinking" {
+    let tok = lfm3c_t_tok()
+    let msgs: Vec<ChatMsg> = [
+        lfm3c_t_msg(.System, "Be brief."),
+        lfm3c_t_msg(.User, "Weather?"),
+        ChatMsg { role: .Assistant, text: "", calls: [ChatCall { name: "get_weather", args: "{\"city\":\"Paris\"}" }] },
+        lfm3c_t_msg(.Tool, "sunny"),
+        lfm3c_t_msg(.Tool, "22C"),
+    ]
+    let tool = "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"]}}}"
+    let ids = dory2_chat_encode(tok, msgs, [tool], true, false)?
+    let out = lfm3c_t_text(tok, ids)
+    assert ids[0] != tok.bos
+    assert out.starts_with("<|im_start|>system\nBe brief.\n\n# Tools\n")
+    assert out.contains("<function>\n<name>get_weather</name>\n<description>Get weather</description>")
+    assert out.contains("<parameter>\n<name>city</name>\n<type>string</type>")
+    assert out.contains("<required>[\"city\"]</required>")
+    assert out.contains("<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<|im_end|>\n")
+    assert out.contains("<|im_start|>user\n<tool_response>\nsunny\n</tool_response>\n<tool_response>\n22C\n</tool_response>\n<|im_end|>\n")
+    assert out.ends_with("<|im_start|>assistant\n<think>\n")
+    let nt = dory2_chat_encode(tok, [lfm3c_t_msg(.User, "hi")], [], false, false)?
+    let nout = lfm3c_t_text(tok, nt)
+    assert nout == "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+}
+
+pub test "dory2 sampling defaults match generation_config.json" {
+    let p = dory2_chat_params()
+    assert p.temperature == 1.0f32 && p.top_p == 0.95f32 && p.top_k == 0 && p.min_p == 0.0f32 && p.repeat_penalty == 1.0f32
+}

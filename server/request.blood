@@ -15,6 +15,8 @@ pub enum Backend {
     Generic
     /// LFM3 and LFM3-Cyber through bcpp.Lfm3Model and bcpp.Lfm3Graph.
     Lfm3
+    /// NVIDIA Nemotron-Labs Dory 2.0 through bcpp.Dory2Model and bcpp.Dory2Graph.
+    Dory2
 }
 
 /// The loaded model as the request parsers need it.
@@ -99,6 +101,7 @@ priv fn opt_num(v: std.json.Value, key: str, dflt: f32, lo: f64, hi: f64) -> f32
 /// top-k 50, repeat 1.1); other models keep llama.cpp's defaults.
 pub fn sampling_defaults(h: Host) -> bcpp.SampleParams {
     if h.backend == Backend.Lfm3 { return bcpp.lfm3_chat_params() }
+    if h.backend == Backend.Dory2 { return bcpp.dory2_chat_params() }
     bcpp.SampleParams {
         temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32,
         repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0,
@@ -164,7 +167,7 @@ pub fn text_of(content: std.json.Value) -> str fails { Refused } {
 /// Text of an earlier assistant turn. Qwen3's template drops the thinking part of old turns.
 /// LFM3 keeps the text as written; its template strips old thinking itself.
 pub fn old_reply(h: Host, text: str) -> str {
-    if h.backend == Backend.Lfm3 { return text.clone() }
+    if h.backend == Backend.Lfm3 || h.backend == Backend.Dory2 { return text.clone() }
     if h.style != bcpp.ChatStyle.ChatMl { return text.clone() }
     let i = std.text.rfind(text, "</think>") ?? std.u64.MAX
     if i == std.u64.MAX { return text.clone() }
@@ -216,6 +219,11 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
     if h.backend == Backend.Lfm3 {
         let ids = bcpp.lfm3_chat_encode(h.tok, msgs, texts, !no_think, false) catch { bcpp.GpuError { message } => fail bad(message) }
+        if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+        return ids
+    }
+    if h.backend == Backend.Dory2 {
+        let ids = bcpp.dory2_chat_encode(h.tok, msgs, texts, !no_think, false) catch { bcpp.GpuError { message } => fail bad(message) }
         if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
         return ids
     }

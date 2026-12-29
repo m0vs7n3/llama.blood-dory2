@@ -351,7 +351,6 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     if (strcmp(s, "dory2_group_rmsnorm") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strcmp(s, "dory2_kv_store") == 0) { *words_mask = 1u << 5; *req_tx = 64; return 1; }
     if (strcmp(s, "dory2_kv_store_q8") == 0) { *words_mask = 1u << 5; *req_tx = 128; return 1; }
-    if (strcmp(s, "dory2_attn_q8") == 0) { *words_mask = 1u << 5; *req_tx = 128; return 1; }
     if (strcmp(s, "dory2_kv_store_t3") == 0) { *words_mask = 1u << 8; *req_tx = 128; return 1; }
     if (strcmp(s, "dory2_attn_q8") == 0) { *words_mask = 1u << 5; *req_tx = 256; return 1; }
     if (strcmp(s, "dory2_attn_t3") == 0 || strcmp(s, "dory2_attn_t3_pre") == 0) { *words_mask = 1u << 8; *req_tx = 256; return 1; }

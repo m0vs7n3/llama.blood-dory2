@@ -471,3 +471,212 @@ pub fn lfm3_parse_reply_from(text: str, open_prefilled: bool) -> Lfm3Reply {
 pub fn lfm3_parse_reply(text: str) -> Lfm3Reply {
     lfm3_parse_reply_from(text, false)
 }
+
+/// Sampling defaults for Dory 2.0 from `generation_config.json` (T=1.0, top_p=0.95).
+pub fn dory2_chat_params() -> SampleParams {
+    SampleParams {
+        temperature: 1.0f32,
+        top_k: 0,
+        top_p: 0.95f32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.0f32,
+        repeat_last_n: 64,
+        seed: 0,
+    }
+}
+
+priv fn d2c_render_tool_xml(text: str) -> Option<str> fails { GpuError } {
+    let v = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "each tool must be valid JSON" },
+    }
+    let fnval = if v.get_view("function") is .Some(f) { f.to_owned() } else { v }
+    if !fnval.is_object() { fail GpuError { message: "each tool must be a JSON object" } }
+    let .Some(name_v) = fnval.get_view("name") else { fail GpuError { message: "tool missing name" } }
+    let .Some(name) = name_v.as_str() else { fail GpuError { message: "tool name must be a string" } }
+    let out: str = "\n<function>\n<name>"
+    out.push(name)
+    out.push("</name>")
+    if fnval.get_view("description") is .Some(dv) {
+        if dv.as_str() is .Some(ds) {
+            out.push("\n<description>")
+            out.push(ds.trim())
+            out.push("</description>")
+        }
+    }
+    out.push("\n<parameters>")
+    if fnval.get_view("parameters") is .Some(pv) {
+        let pown = pv.to_owned()
+        if pown.get_view("properties") is .Some(props_v) {
+            match props_v.to_owned() {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        out.push("\n<parameter>\n<name>")
+                        out.push(keys[i])
+                        out.push("</name>")
+                        if values[i].get_view("type") is .Some(tv) {
+                            if tv.as_str() is .Some(ts) {
+                                out.push("\n<type>")
+                                out.push(ts)
+                                out.push("</type>")
+                            }
+                        }
+                        if values[i].get_view("description") is .Some(pdv) {
+                            if pdv.as_str() is .Some(pds) {
+                                out.push("\n<description>")
+                                out.push(pds.trim())
+                                out.push("</description>")
+                            }
+                        }
+                        if values[i].get_view("enum") is .Some(ev) {
+                            out.push("\n<enum>")
+                            lfm3c_put_json(ev.to_owned(), mut out)
+                            out.push("</enum>")
+                        }
+                        out.push("\n</parameter>")
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pown.get_view("required") is .Some(rv) {
+            out.push("\n<required>")
+            lfm3c_put_json(rv.to_owned(), mut out)
+            out.push("</required>")
+        }
+    }
+    out.push("\n</parameters>\n</function>")
+    .Some(out)
+}
+
+priv fn Lfm3cBuf.d2_tool_call(mut b: Lfm3cBuf, tok: Tokenizer, c: ChatCall) fails { GpuError } {
+    let trimmed = c.args.trim()
+    let args_val: Option<std.json.Value> = if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        .None
+    } else {
+        let v = try { std.json.Value.parse(trimmed)? } catch {
+            std.json.Bad { .. } => fail GpuError { message: "tool call arguments for ${c.name} must be JSON" },
+        }
+        if !v.is_object() {
+            fail GpuError { message: "tool call arguments for ${c.name} must be a JSON object" }
+        }
+        .Some(v)
+    }
+    b.mark(tok, "<tool_call>")?
+    b.text("\n<function=")
+    b.text(c.name)
+    b.text(">\n")
+    if args_val is .Some(v) {
+        match v {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    b.text("<parameter=")
+                    b.text(keys[i])
+                    b.text(">\n")
+                    let rendered: str = ""
+                    lfm3c_put_value(values[i], mut rendered)
+                    b.text(rendered)
+                    b.text("\n</parameter>\n")
+                }
+            }
+            _ => {}
+        }
+    }
+    b.text("</function>\n")
+    b.mark(tok, "</tool_call>")?
+    b.text("\n")
+}
+
+/// Prompt tokens for `msgs` using Dory 2.0's official Jinja template (`chat_template.jinja`):
+/// no BOS `<s>`, `<|im_start|>`/`<|im_end|>`, XML tool definitions, grouped user `<tool_response>`
+/// turns, and `<think>\n` (or `<think></think>` when thinking is disabled).
+pub fn dory2_chat_encode(tok: Tokenizer, msgs: [ChatMsg], tools: [str], enable_thinking: bool, preserve_thinking: bool) -> Vec<u32> fails { GpuError } {
+    let b = Lfm3cBuf { ids: [], plain: "" }
+    let start: u64 = 0
+    let system_text: str = ""
+    if msgs.len() > 0 && msgs[0].role == ChatRole.System {
+        if !msgs[0].text.is_empty() { system_text = msgs[0].text.clone() }
+        start = 1
+    }
+    let tool_xml: Vec<str> = []
+    for t in tools {
+        if d2c_render_tool_xml(t)? is .Some(x) { tool_xml.push(x) }
+    }
+
+    b.mark(tok, "<|im_start|>")?
+    b.text("system\n")
+    if !system_text.is_empty() { b.text(system_text) }
+    if tool_xml.len() > 0 {
+        if !system_text.is_empty() { b.text("\n\n") }
+        b.text("# Tools\n\nYou have access to the following functions:\n\n<tools>")
+        for x in tool_xml { b.text(x) }
+        b.text("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n")
+        b.mark(tok, "<tool_call>")?
+        b.text("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n")
+        b.mark(tok, "</tool_call>")?
+        b.text("\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ")
+        b.mark(tok, "<tool_call>")?
+        b.mark(tok, "</tool_call>")?
+        b.text(" XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
+    }
+    b.mark(tok, "<|im_end|>")?
+    b.text("\n")
+
+    let last_user: i64 = -1
+    for i in start..msgs.len() {
+        let idx = (i - start).to_i64()
+        if msgs[i].role == ChatRole.User { last_user = idx }
+    }
+
+    let i = start
+    while i < msgs.len() {
+        let m = msgs[i]
+        let idx = (i - start).to_i64()
+        match m.role {
+            .Tool => {
+                b.mark(tok, "<|im_start|>")?
+                b.text("user\n")
+                while i < msgs.len() && msgs[i].role == ChatRole.Tool {
+                    b.tool_response(tok, msgs[i].text)?
+                    b.text("\n")
+                    i += 1
+                }
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+                continue
+            }
+            .Assistant => {
+                b.mark(tok, "<|im_start|>")?
+                b.text("assistant\n")
+                let keep = preserve_thinking || idx > last_user
+                b.assistant_content(tok, m, keep, enable_thinking)?
+                if m.calls.len() > 0 {
+                    if !m.text.is_empty() { b.text("\n") }
+                    for c in m.calls { b.d2_tool_call(tok, c)? }
+                }
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            _ => {
+                b.mark(tok, "<|im_start|>")?
+                b.text(lfm3c_role_name(m.role))
+                b.text("\n")
+                if !m.text.is_empty() { b.text(m.text) }
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+        }
+        i += 1
+    }
+
+    b.mark(tok, "<|im_start|>")?
+    b.text("assistant\n")
+    if enable_thinking {
+        b.mark(tok, "<think>")?
+        b.text("\n")
+    } else {
+        b.mark(tok, "<think>")?
+        b.mark(tok, "</think>")?
+    }
+    b.flush(tok)
+    b.ids
+}
