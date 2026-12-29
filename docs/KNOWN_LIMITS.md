@@ -1,0 +1,86 @@
+# Known limits
+
+This page records the gaps between the project's original targets and the committed
+measurements. It is intentionally narrower than the feature summary in [README](../README.md);
+see [VERIFICATION](VERIFICATION.md) for the run log and [PONYTAIL_REPORT](PONYTAIL_REPORT.md)
+plus [stats/ponytail_metrics.json](stats/ponytail_metrics.json) for code-size accounting.
+
+## 1. Oracle parity gate: NOT exact everywhere
+
+The original "oracle exact" target was exact greedy token parity on every prompt and every
+Dory2 loop/KV configuration. **That gate is not met.** The committed measured truth is:
+
+- Overall: **56/60 prompts exact**, **2,540/2,613 tokens (97.21%)**.
+- k1 last-loop: 523/530 tokens (11/12 prompts exact).
+- k2 per-loop: 521/521 tokens (12/12 prompts exact).
+- k2 last-loop: 518/522 tokens (11/12 prompts exact).
+- k4 per-loop: 492/520 tokens (11/12 prompts exact).
+- k4 last-loop: 486/520 tokens (11/12 prompts exact).
+
+The mismatches are single-token near-ties or short-prefix differences. They are retained as
+measured; outputs, weights, prompts, and tie rules were not adjusted to hide them. Do not claim
+bit-exact or universal parity. Per-config details are in the committed manifests
+`bench/results/dory2_oracle.json` (reference oracle) and `bench/results/dory2_m2_parity.json`
+(comparison results).
+
+Reproduction (from the repo root, with the built `bcpp` binary and model present):
+
+```sh
+DORY2_MODEL=models/Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf BCPP=./bcpp bash tests/verify_dory2.sh parity
+```
+
+That command runs `bench/verify_dory2_parity.py` against `bench/results/dory2_oracle.json`
+and rewrites `bench/results/dory2_m2_parity.json` in place; compare the fresh counts with the
+committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
+`bash tests/verify_dory2.sh c-parity`; it builds both C harnesses and invokes
+`python3 tests/compare_dory2_parity.py kernel CPU.bin VK.bin` and
+`python3 tests/compare_dory2_parity.py kv CPU.bin VK.bin` with the documented tolerances.
+
+## 2. LOC target: only a narrow product-scope pass
+
+- **Scope/definition:** git-tracked hand-written source files in `.blood`, `.c`, `.h`,
+  `.cpp`, `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
+  `.sh`, plus `Makefile`/`CMakeLists.txt`, excluding generated/vendored/asset/result/model
+  trees (`src/unicode_tables.blood`, `src/vulkan/vulkan.h`, `docs/blood-ref/`,
+  `docs/upstream/`, `bench/results/`, `tests/expected/`, `tests/prompts/`, `models/`, `build/`,
+  `.blood/`). The exact counting command is in the provenance section of
+  [PONYTAIL_REPORT](PONYTAIL_REPORT.md).
+- **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
+  47,560 LOC; the current tree is **40,354 LOC**. That saves **7,206 LOC (15.15%)**, which is
+  **72 LOC below** the -15% target of 40,426 LOC. It passes the product-source target only
+  narrowly.
+- **Full final tree including the mandated scanner:** `tools/bullshit_scan.py` is 601 LOC;
+  the complete source count is **40,955 LOC**. That saves **6,605 LOC (13.89%)**, which is
+  **529 LOC above** the 40,426 LOC target. **The -15% target is missed when the scanner is
+  counted.**
+- **Pending shader work:** further shader LOC reductions are owned by the kernel-slimmer in
+  a separate worktree; they are not included in these counts and no pending numbers are
+  claimed here. This W2b change only deduplicated Python test helpers.
+
+## 3. Other honest limits
+
+- **Weights/model license:** Dory2 4B GGUF weights are not bundled. Users must obtain them
+  from the upstream publisher and follow the NVIDIA Nemotron-Labs model license/terms; see
+  [THIRD_PARTY.md](../THIRD_PARTY.md). Only the Q4_K_M GGUF was validated; other quantizations
+  are untested.
+- **Tokenizer parity is bounded by its cases:** the committed check is 12/12 exact cases
+  against `llama-tokenize` (see [VERIFICATION](VERIFICATION.md)); this is not an exhaustive
+  proof over all languages, special-token combinations, or malformed input.
+- **Hardware/backend scope:** Dory2 validation is on Linux Vulkan plus the CPU golden parity
+  bridge. Metal and CUDA Dory2 kernels are ABI-wired but lack hardware verification in the
+  committed evidence. Timing and RSS figures are hardware/load dependent; the JSON records
+  are the source of truth, not universal performance guarantees.
+- **KV quantization:** Turbo3 KV is lossy (committed cosine similarity 0.992788 vs FP16) and
+  opt-in; use FP16 or Q8_0 when accuracy matters. Self-speculative decoding is experimental and
+  measured slower than the reference in the committed evidence.
+- **Server/API scope:** the server binds localhost only, has no TLS or authentication layer,
+  and implements the documented OpenAI/Anthropic subset (with tool-call and streaming
+  behaviors exercised by the committed checks). Long prompts are limited by `--ctx`/`--tail`
+  and shared-prefix scheduling; load, multi-client stress, and non-local deployment are not
+  validated by the committed server E2E record. The general server test suite covers the
+  inherited LFM3 path; Dory2 has its own E2E script (`bench/verify_dory2_server.py`).
+- **GPU test execution:** weight- and GPU-dependent Dory2 checks are evidence scripts, not
+  runnable in a weightless CPU-only environment. Serialize GPU runs with `flock` as described
+  in the README.
+- **Legacy paths retained:** the inherited LFM3/d1 code, tests, and server scaffolding remain
+  to avoid feature/test loss; they are not removed just to lower LOC.

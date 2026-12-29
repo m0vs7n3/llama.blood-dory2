@@ -22,26 +22,50 @@
 - W0 baseline and reduction target: 47,560 LOC; a 15 percent reduction target
   is 40,426 LOC.
 - Numeric metrics are recorded in `docs/stats/ponytail_metrics.json`.
+- Exact counting command (run from the repo root; it prints `(files, LOC)` for product source
+  excluding the scanner and for the full tree including it):
+
+```python
+python3 - <<'PY'
+import os, subprocess
+files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+exts = {".blood", ".c", ".h", ".cpp", ".hpp", ".m", ".mm", ".metal", ".cu", ".cuh",
+        ".comp", ".inc", ".glsl", ".py", ".sh"}
+exclude_prefixes = ("docs/blood-ref/", "docs/upstream/", "bench/results/", "tests/expected/",
+                    "tests/prompts/", "models/", "build/", ".blood/")
+exclude_files = {"src/unicode_tables.blood", "src/vulkan/vulkan.h"}
+scanner = "tools/bullshit_scan.py"
+def total(skip_scanner):
+    keep = [f for f in files if not f.startswith(exclude_prefixes) and f not in exclude_files
+            and not (skip_scanner and f == scanner)
+            and (os.path.splitext(f)[1] in exts or f in ("Makefile", "CMakeLists.txt"))]
+    return len(keep), sum(sum(1 for _ in open(f, encoding="utf-8", errors="ignore")) for f in keep)
+print("product", total(True), "including_scanner", total(False))
+PY
+```
+
+- Kernel-slimmer shader LOC reductions are pending in a separate worktree; they are not
+  included in these counts and no pending numbers are claimed here.
 
 ## Result (W0 -> final)
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 47,560 LOC | 40,374 LOC |
-| Hand-written LOC incl. scanner (223 files, final tree) | 47,560 LOC | 40,975 LOC (13.85% saved — misses -15% target by 549 LOC) |
+| Hand-written LOC | 47,560 LOC | 40,354 LOC |
+| Hand-written LOC incl. scanner (223 files, final tree) | 47,560 LOC | 40,955 LOC (13.89% saved — misses -15% target by 529 LOC) |
 | Source files | 199 | 222 |
 | README lines | 220 lines | 135 lines |
-| All Markdown lines | 2,225 lines | 2,615 lines |
+| All Markdown lines | 2,225 lines | 2,726 lines |
 | Duplicate function groups / raw repeated-body lines | 70 / 3,124 | 32 / 164 |
-| Repeated 5-line windows / upper duplicate lines | 877 / 37,260 | 202 / 4,075 |
+| Repeated 5-line windows / upper duplicate lines | 877 / 37,260 | 202 / 4,085 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
-| Comment/LOC ratio | 3.4 percent | 4.2 percent |
+| Comment/LOC ratio | 3.4 percent | 4.1 percent |
 
-Saved 7,186 LOC (15.11% of baseline), 52 LOC below the target. Status:
-**PASS** under the product-source scope (narrow 52-LOC margin). Including the
-mandated 601-LOC audit scanner, the final tree is 40,975 LOC (13.85% saved),
-549 LOC above the target — **the 15 percent target is missed when the scanner
+Saved 7,206 LOC (15.15% of baseline), 72 LOC below the target. Status:
+**PASS** under the product-source scope (narrow 72-LOC margin). Including the
+mandated 601-LOC audit scanner, the final tree is 40,955 LOC (13.89% saved),
+529 LOC above the target — **the 15 percent target is missed when the scanner
 is counted**.
 
 Verification evidence retained: 15/15 Blood unit tests (`lfm3`/`d1`), 7/7 LFM3
@@ -69,8 +93,9 @@ The four files over the 1,500-line review threshold are justified in
 
 - Accepted: removed the tracked upstream demo GIF and non-source upstream API
   dumps; scrubbed local paths from scripts/results; rewrote README for Dory2;
-  added architecture/verification/allowlist docs and Dory2 parity runner/tests;
-  shared Python helpers, Vulkan include/helper templates and Dory2 helper code;
+  added architecture/verification/allowlist/known-limits docs and Dory2 parity
+  runner/tests; shared Python helpers (including HTTP/env/report helpers via
+  `tests/lfm3_common.py`), Vulkan include/helper templates and Dory2 helper code;
   removed dead helpers.
 - Rejected: deleting Dory2 or retained LFM3/d1 modules or tests; merging
   `dory2_attn_t3` with `dory2_attn_t3_pre` (different algorithms, ABI only);

@@ -4,8 +4,8 @@
   "provenance": {
     "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
     "w0_commit": "4415d66",
-    "final_source_commit": "5034db6",
-    "measured_on": "2026-12-28",
+    "final_source_commit": "2b0318b",
+    "measured_on": "2026-12-29",
     "w0_loc": 47560,
     "target_reduction_pct": 15,
     "inc_template_loc": 905,
@@ -14,30 +14,30 @@
   },
   "loc": {
     "w0": 47560,
-    "final": 40374,
-    "saved": 7186,
-    "saved_pct": 15.11,
+    "final": 40354,
+    "saved": 7206,
+    "saved_pct": 15.15,
     "target_15pct_loc": 40426,
-    "below_target_loc": 52,
+    "below_target_loc": 72,
     "files_w0": 199,
     "files_final": 222,
-    "final_including_scanner_loc": 40975,
+    "final_including_scanner_loc": 40955,
     "files_final_including_scanner": 223,
-    "saved_including_scanner_loc": 6585,
-    "saved_including_scanner_pct": 13.85,
-    "gap_above_target_loc_including_scanner": 549
+    "saved_including_scanner_loc": 6605,
+    "saved_including_scanner_pct": 13.89,
+    "gap_above_target_loc_including_scanner": 529
   },
   "docs": {
     "readme_lines_w0": 220,
     "readme_lines_final": 135,
     "markdown_lines_w0": 2225,
-    "markdown_lines_final": 2615,
+    "markdown_lines_final": 2726,
     "doc_dup_lines_w0": 1,
     "doc_dup_paras_w0": 0,
     "doc_dup_lines_final": 2,
     "doc_dup_paras_final": 0,
     "comment_loc_pct_w0": 3.4,
-    "comment_loc_pct_final": 4.2
+    "comment_loc_pct_final": 4.1
   },
   "duplication": {
     "dup_function_groups_w0": 70,
@@ -47,7 +47,7 @@
     "repeated_windows_w0": 877,
     "upper_dup_lines_w0": 37260,
     "repeated_windows_final": 202,
-    "upper_dup_lines_final": 4075,
+    "upper_dup_lines_final": 4085,
     "dead_private_symbols_w0": 2,
     "dead_private_symbols_final": 0
   },
