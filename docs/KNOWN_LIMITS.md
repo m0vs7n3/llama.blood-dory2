@@ -53,16 +53,12 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   `.blood/`). The exact counting command is in the provenance section of
   [PONYTAIL_REPORT](PONYTAIL_REPORT.md).
 - **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
-  47,560 LOC; the current tree is **39,816 LOC** (227 files). That saves **7,744 LOC (16.28%)**,
-  which is **610 LOC below** the -15% target of 40,426 LOC.
-- **Full final tree including the mandated scanner:** `tools/bullshit_scan.py` is 603 LOC;
-  the complete source count is **40,419 LOC** (228 files). That saves **7,141 LOC (15.01%)**,
-  which is **7 LOC below** the 40,426 LOC target. It clears -15% narrowly even when the scanner
+  47,560 LOC; the current tree (`e0087f3`) is **39,824 LOC** (227 files). That saves **7,736 LOC (16.27%)**,
+  which is **602 LOC below** the -15% target of 40,426 LOC.
+- **Full final tree including the mandated scanner:** `tools/bullshit_scan.py` is 593 LOC;
+  the complete source count is **40,417 LOC** (228 files). That saves **7,143 LOC (15.02%)**,
+  which is **9 LOC below** the 40,426 LOC target. It clears -15% narrowly even when the scanner
   is counted.
-- **Pending shader work:** further shader LOC reductions are owned by the kernel-slimmer in
-  a separate worktree; they are not included in these counts and no pending numbers are
-  claimed here. This W2b change only deduplicated Python test helpers.
-
 ## 3. Other honest limits
 
 - **Weights/model license:** Dory2 4B GGUF weights are not bundled. Users must obtain them

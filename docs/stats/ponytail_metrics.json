@@ -4,34 +4,34 @@
   "provenance": {
     "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
     "w0_commit": "4415d66",
-    "final_source_commit": "polish/B2",
+    "final_source_commit": "e0087f3",
     "measured_on": "2026-12-29",
     "w0_loc": 47560,
     "target_reduction_pct": 15,
-    "inc_template_loc": 905,
-    "loc_scope": "product and tooling source on polish/B2, excluding the mandated audit scanner tools/bullshit_scan.py",
-    "scanner_loc_excluded": 603
+    "inc_template_loc": 1323,
+    "loc_scope": "product and tooling source at e0087f3 on polish/B2, excluding the mandated audit scanner tools/bullshit_scan.py",
+    "scanner_loc_excluded": 593
   },
   "loc": {
     "w0": 47560,
-    "final": 39816,
-    "saved": 7744,
-    "saved_pct": 16.28,
+    "final": 39824,
+    "saved": 7736,
+    "saved_pct": 16.27,
     "target_15pct_loc": 40426,
-    "below_target_loc": 610,
+    "below_target_loc": 602,
     "files_w0": 199,
     "files_final": 227,
-    "final_including_scanner_loc": 40419,
+    "final_including_scanner_loc": 40417,
     "files_final_including_scanner": 228,
-    "saved_including_scanner_loc": 7141,
-    "saved_including_scanner_pct": 15.01,
-    "below_target_loc_including_scanner": 7
+    "saved_including_scanner_loc": 7143,
+    "saved_including_scanner_pct": 15.02,
+    "below_target_loc_including_scanner": 9
   },
   "docs": {
     "readme_lines_w0": 220,
     "readme_lines_final": 135,
     "markdown_lines_w0": 2225,
-    "markdown_lines_final": 2726,
+    "markdown_lines_final": 2857,
     "doc_dup_lines_w0": 1,
     "doc_dup_paras_w0": 0,
     "doc_dup_lines_final": 2,
@@ -65,12 +65,12 @@
     {
       "path": "src/vulkan_bridge.c",
       "w0": 2013,
-      "final": 2034
+      "final": 2036
     },
     {
       "path": "src/dory2.blood",
       "w0": 1755,
-      "final": 1781
+      "final": 1782
     },
     {
       "path": "src/lfm3.blood",
@@ -79,7 +79,8 @@
     }
   ],
   "test_counts": {
-    "blood_unit_lfm3_d1": "15/15",
+    "blood_unit_dory2": "2/2",
+    "blood_unit_lfm3_d1": "22/22",
     "server_lfm3": "7/7",
     "oracle_prompts_exact": "56/60",
     "agent_parity_tokens_exact": "32/32",
