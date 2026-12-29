@@ -52,8 +52,8 @@ PY
 | Hand-written LOC | 47,560 LOC | 39,824 LOC |
 | Hand-written LOC incl. scanner (228 files, final tree) | 47,560 LOC | 40,417 LOC (15.02% saved — 9 LOC below -15% target) |
 | Source files | 199 | 227 |
-| README lines | 220 lines | 135 lines |
-| All Markdown lines | 2,225 lines | 2,857 lines |
+| README lines | 220 lines | 134 lines |
+| All Markdown lines | 2,225 lines | 2,878 lines |
 | Duplicate function groups / raw repeated-body lines | 70 / 3,124 | 32 / 164 |
 | Repeated 5-line windows / upper duplicate lines | 877 / 37,260 | 202 / 4,085 |
 | Dead private symbols | 2 | 0 |

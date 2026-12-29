@@ -44,4 +44,4 @@ data/evidence (upstream metadata, `bench/results/*.json`).
 - [`DORY2_SPEC.md`](DORY2_SPEC.md): architecture equations, layer map, KV byte math, GGUF inventory.
 - [`upstream/`](upstream/): upstream Dory2 config, chat template, generation config, tokenizer config, GGUF inventory.
 - [`BULLSHIT_ALLOW.md`](BULLSHIT_ALLOW.md): scanner allowlist for real false positives only.
-- `docs/PLAN.md`, `docs/GATE0.md`, `docs/FROZEN.sha256`, `docs/blood-ref/`: inherited llama.blood v1 process notes and Blood references retained for test provenance/CI smoke tooling.
+- `docs/archive/PLAN.md`, `docs/archive/GATE0.md`, `docs/FROZEN.sha256`, `docs/blood-ref/`: inherited llama.blood v1 process notes and Blood references retained for test provenance/CI smoke tooling.

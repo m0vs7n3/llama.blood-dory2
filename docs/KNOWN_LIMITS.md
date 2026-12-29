@@ -2,7 +2,7 @@
 
 This page records the gaps between the project's original targets and the committed
 measurements. It is intentionally narrower than the feature summary in [README](../README.md);
-see [VERIFICATION](VERIFICATION.md) for the run log and [PONYTAIL_REPORT](PONYTAIL_REPORT.md)
+see [VERIFICATION](VERIFICATION.md) for the run log and [PONYTAIL_REPORT](archive/PONYTAIL_REPORT.md)
 plus [stats/ponytail_metrics.json](stats/ponytail_metrics.json) for code-size accounting.
 
 ## 1. Oracle parity gate: NOT exact everywhere
@@ -51,7 +51,7 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   trees (`src/unicode_tables.blood`, `src/vulkan/vulkan.h`, `docs/blood-ref/`,
   `docs/upstream/`, `bench/results/`, `tests/expected/`, `tests/prompts/`, `models/`, `build/`,
   `.blood/`). The exact counting command is in the provenance section of
-  [PONYTAIL_REPORT](PONYTAIL_REPORT.md).
+  [PONYTAIL_REPORT](archive/PONYTAIL_REPORT.md).
 - **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
   47,560 LOC; the current tree (`e0087f3`) is **39,824 LOC** (227 files). That saves **7,736 LOC (16.27%)**,
   which is **602 LOC below** the -15% target of 40,426 LOC.

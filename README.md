@@ -129,7 +129,6 @@ GPU runs must be serialized: wrap model/GPU commands in `flock` against a shared
 
 ## Docs, license, credits
 
-- Architecture and Dory2 specification: [`docs/DORY2_SPEC.md`](docs/DORY2_SPEC.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/upstream/`](docs/upstream/).
-- Scanner allowlist (real false positives only): [`docs/BULLSHIT_ALLOW.md`](docs/BULLSHIT_ALLOW.md).
+- Documentation index: [`docs/README.md`](docs/README.md) ([`ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`DORY2_SPEC.md`](docs/DORY2_SPEC.md), [`KNOWN_LIMITS.md`](docs/KNOWN_LIMITS.md), [`VERIFICATION.md`](docs/VERIFICATION.md), [`BULLSHIT_ALLOW.md`](docs/BULLSHIT_ALLOW.md), [`upstream/`](docs/upstream/), [`archive/`](docs/archive/)).
 - Code license: MIT (`LICENSE`), copyright Hemant, extending upstream `llama.blood`. Third-party notices, the NVIDIA Nemotron-Labs Dory 2.0 model attribution/weights-not-included notice, and the LiquidAI LFM Open License for retained LFM3/d1 code: [`THIRD_PARTY.md`](THIRD_PARTY.md) and [`LFM_OPEN_LICENSE.txt`](LFM_OPEN_LICENSE.txt).
 - Credit: NVIDIA Nemotron-Labs Dory 2.0 model and specification; neon for the Dory2 implementation/kernels; the blood-metal bridge design (MIT); LiquidAI for LFM3/d1 model definitions; `shan18/llama.cpp` PR #32766 Dory2 reference baseline used for oracle recordings.
