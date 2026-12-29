@@ -21,11 +21,8 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def env_with_libs():
-    env = os.environ.copy()
-    return env
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lfm3_common import env_with_libs
 
 
 def bloodlfm_format(system, user, think):

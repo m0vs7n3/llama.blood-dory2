@@ -13,12 +13,13 @@ Any failure exits nonzero. The last line is PASS or FAIL.
 """
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lfm3_common import free_port, post
 
 SERVER = "bench/baseline/llama-b13707/llama-server"
 DATE = "26 Jul 2024"
@@ -30,17 +31,6 @@ CHATS = {
                     ("assistant", "Hello! How can I help?"), ("user", "What is 2+2?")],
     "untrimmed text": [("system", "  Be brief.\n"), ("user", "\n  Name three rivers.  \n\n")],
 }
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def post(port, path, body):
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    return json.load(urllib.request.urlopen(req, timeout=60))
 
 
 def start_server(model, port, extra):

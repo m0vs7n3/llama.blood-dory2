@@ -22,13 +22,14 @@ finite. Any failure exits nonzero. The last line is PASS or FAIL.
 import json
 import math
 import os
-import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lfm3_common import free_port, post
 
 import numpy as np
 
@@ -232,17 +233,6 @@ def part_random(tmp):
             refused_bad += 1
     print(f"part 1: {len(refuse) - refused_bad}/{len(refuse)} vectors with nothing valid to draw are refused")
     return bad == 0 and refused_bad == 0
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def post(port, path, body):
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    return json.load(urllib.request.urlopen(req, timeout=120))
 
 
 def start_server(model, port):

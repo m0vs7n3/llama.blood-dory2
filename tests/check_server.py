@@ -46,13 +46,10 @@ OK_ORIGIN = "http://ok.test"
 WEATHER = {"name": "get_weather", "description": "Get the current weather for a city.",
            "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}}, "required": ["city"]}}
 
-bad = 0
+from lfm3_common import Reporter
 
-
-def report(ok, text):
-    global bad
-    bad += not ok
-    print(f"{'ok ' if ok else 'BAD'} {text}", flush=True)
+rep = Reporter()
+report = rep.report
 
 
 class Server:
@@ -444,7 +441,6 @@ def speed(srv, model):
 
 
 def session(model, checks, *extra):
-    global bad
     t0 = time.monotonic()
     srv = Server(model, *extra)
     try:
@@ -469,8 +465,8 @@ def main():
                     lambda s: check_tool_prompts(s, model)])
     session(tool_model, [lambda s: check_tool_prompts(s, tool_model), check_tool_calls], "--no-think")
     session(speed_model, [lambda s: check_tool_calls(s, answers=False), lambda s: speed(s, speed_model)])
-    print("check_server:", "PASS" if bad == 0 else f"FAIL ({bad})")
-    sys.exit(0 if bad == 0 else 1)
+    print("check_server:", "PASS" if rep.bad == 0 else f"FAIL ({rep.bad})")
+    sys.exit(0 if rep.bad == 0 else 1)
 
 
 if __name__ == "__main__":

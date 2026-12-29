@@ -33,13 +33,11 @@ N = 64
 TEXT = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "shared_3072.txt")).read()
 HEADER = 128
 
-bad = 0
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lfm3_common import Reporter
 
-
-def report(ok, text):
-    global bad
-    bad += not ok
-    print(f"{'ok ' if ok else 'BAD'} {text}", flush=True)
+rep = Reporter()
+report = rep.report
 
 
 class Server:
@@ -313,8 +311,8 @@ def main():
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    print("PASS" if bad == 0 else "FAIL")
-    sys.exit(1 if bad else 0)
+    print("PASS" if rep.bad == 0 else "FAIL")
+    sys.exit(1 if rep.bad else 0)
 
 
 if __name__ == "__main__":

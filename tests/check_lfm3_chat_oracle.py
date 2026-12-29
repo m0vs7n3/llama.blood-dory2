@@ -37,7 +37,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT_DEFAULT = 18094
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lfm3_common import find_llama_server, read_eos_ids
+from lfm3_common import env_with_libs, find_llama_server, read_eos_ids
 
 TOOLS = [
     {
@@ -105,11 +105,6 @@ EMBEDDED_ORACLE = {
                     "Paris\n</parameter>\n</function>\n</tool_call>"),
     },
 }
-
-
-def env_with_libs():
-    env = os.environ.copy()
-    return env
 
 
 def post_json(port, path, body, timeout=180):

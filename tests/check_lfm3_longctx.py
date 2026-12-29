@@ -40,12 +40,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHARED = os.path.join(ROOT, "tests", "prompts", "shared_3072.txt")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lfm3_common import find_llama_server, read_eos_ids
-
-
-def env_with_libs():
-    env = os.environ.copy()
-    return env
+from lfm3_common import env_with_libs, find_llama_server, read_eos_ids
 
 
 def run_cmd(cmd, timeout, sample_proc=False):
