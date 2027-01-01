@@ -2,7 +2,7 @@
 
 `llama-blood-server MODEL [OPTIONS]` serves one GGUF model on `127.0.0.1` with an
 OpenAI-compatible chat/completions/responses subset and an Anthropic-compatible
-messages subset. This document is the exact supported surface; anything not listed
+messages subset. This document is the exact surface implemented and covered by `server/ux_tests.blood` / `docs/VERIFICATION.md`; anything not listed
 as accepted is either rejected with HTTP 400 or ignored as an unknown field (the
 known-but-unsupported fields are rejected). Run `llama-blood-server --help` for all
 flags and `docs/VERIFICATION.md` for the test evidence.
@@ -133,7 +133,7 @@ only), `max_tokens`/`max_completion_tokens` (first non-zero wins),
   optional `usage` chunk when `stream_options.include_usage` is true, then
   `data: [DONE]`. Thinking is streamed in `reasoning_content`, never mixed into
   `content`. `finish_reason` is `stop`, `length`, or `tool_calls`.
-- `n` above 1 is rejected (`n above 1 is not supported`, `unsupported_parameter`).
+- `n` above 1 is rejected (`n above 1 is not supported`, `unsupported_parameter`; covered by `server/ux_tests.blood`).
   Rejected known unsupported fields: `logprobs`, `top_logprobs`, `response_format`,
   `presence_penalty`, `frequency_penalty`, `logit_bias`, `parallel_tool_calls`,
   `user`, `functions`, `function_call`, `best_of`, `modalities`, `audio`,
@@ -148,8 +148,8 @@ Accepted fields: `model`, `prompt` (string only), `max_tokens`, `temperature`,
 
 - `prompt` is tokenized as raw text with the model tokenizer (no chat template and
   no BOS override beyond the tokenizer's own policy). Array prompts are rejected
-  with 400 `prompt must be a string; array prompts are not supported`. Empty
-  prompts are rejected. `max_tokens:0` is rejected when explicitly provided; omit
+  with 400 `prompt must be a string; array prompts are not supported` (verified by
+  `server/api_compat_tests.blood`). Empty prompts are rejected. `max_tokens:0` is rejected when explicitly provided; omit
   it for "as many as fit".
 - Non-stream replies use `object:"text_completion"` with `choices[0].text`,
   `finish_reason`, and `usage`. Streams send `text_completion` chunks, an optional
@@ -238,5 +238,5 @@ Common: `--port` (default 18091), `--ctx` (default 8192), `--no-think`,
 
 `POST /v1/responses` persistence/tools beyond functions, `/v1/embeddings`,
 `/v1/audio/*`, vision inputs, `/metrics`, Bearer API-key auth, TLS, multi-model
-serving, and queue timeouts are not implemented. See `docs/KNOWN_LIMITS.md` for
+serving, and queue timeouts are out of scope. See `docs/KNOWN_LIMITS.md` for
 the honest scope statement.

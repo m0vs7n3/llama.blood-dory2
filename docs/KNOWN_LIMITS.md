@@ -53,15 +53,18 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   `.blood/`). The exact counting command is in the provenance section of
   [PONYTAIL_REPORT](archive/PONYTAIL_REPORT.md).
 - **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
-  47,560 LOC; the current tree (`9d43840`) is **41,065 LOC** (230 files). That saves
-  **6,495 LOC (13.66%)**, which is **639 LOC above** the -15% target of 40,426 LOC. The
+  47,560 LOC; the current tree (`c950623`) is **41,582 LOC** (233 files). That saves
+  **5,978 LOC (12.57%)**, which is **1,156 LOC above** the -15% target of 40,426 LOC. The
   `/v1/completions` and `/v1/responses` extension added 623 source LOC (moving this scope
-  from below target to above it), and the cache/script security hardening plus checked
-  server loader and Vulkan fixes added another 618 LOC.
+  from below target to above it), the cache/script security hardening plus checked
+  server loader and Vulkan fixes added 618 LOC, and the UX/DX CLI/server/API changes plus
+  new tests and the removed legacy bench harness added a net 517 LOC.
 - **Full tree including the mandated scanner:** `tools/bullshit_scan.py` is 593 LOC;
-  the complete source count is **41,658 LOC** (231 files). That saves **5,902 LOC (12.41%)**,
-  which is **1,232 LOC above** the 40,426 LOC target. Neither scope meets the -15% target now;
-  the code was kept rather than trimming tests or features to hide the gap.
+  the complete source count is **42,175 LOC** (234 files). That saves **5,385 LOC (11.32%)**,
+  which is **1,749 LOC above** the 40,426 LOC target. Neither scope meets the -15% target now;
+  the code was kept rather than trimming tests or features to hide the gap. The earlier
+  pre-extension tree also missed the scanner-inclusive target; these changes make the gap
+  larger, not smaller.
 ## 3. Other honest limits
 
 - **Weights/model license:** Dory2 4B GGUF weights are not bundled. Users must obtain them
@@ -78,21 +81,24 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
 - **KV quantization:** Turbo3 KV is lossy (committed cosine similarity 0.992788 vs FP16) and
   opt-in; use FP16 or Q8_0 when accuracy matters. Self-speculative decoding is experimental and
   measured slower than the reference in the committed evidence.
-- **Server/API scope:** the server binds localhost only, has no TLS or authentication layer,
-  and implements the documented OpenAI/Anthropic subset (with tool-call and streaming
-  behaviors exercised by the committed checks). `/v1/completions` accepts only a string prompt
-  (array prompts return HTTP 400), tokenizes it as raw text without a chat template, and does
-  not support `echo`/`logprobs`; reasoning is not surfaced in its `text`. `/v1/responses` is a
-  stateless subset: string or message-array `input` with text-only parts, `instructions`,
-  `max_output_tokens`/`max_tokens`, `temperature`, `top_p`, `stream`, and function `tools`
-  converted to the chat prompt; stored responses/`previous_response_id`, built-in tool types,
-  vision/audio parts, and reasoning output items are not supported. Streaming `/v1/responses`
-  emits the documented text events plus function-call argument events when tools produce
-  calls; it is covered by CPU unit tests in `server/api_compat_tests.blood`, not by the
-  committed GPU server E2E record. Long prompts are limited by `--ctx`/`--tail` and
-  shared-prefix scheduling; load, multi-client stress, and non-local deployment are not
-  validated by the committed server E2E record. The general server test suite covers the
-  inherited LFM3 path; Dory2 has its own E2E script (`bench/verify_dory2_server.py`).
+- **Server/API scope:** the exact supported API subset, per-backend sampling defaults,
+  accepted/rejected fields, error envelopes/codes, health schema, and flags by architecture
+  are documented in [`docs/API.md`](API.md). The server binds localhost only on default port
+  18091 (changed from the reserved 8080), has no TLS or authentication layer, and rejects
+  flags/fields it would otherwise ignore instead of silently accepting them. `/v1/completions`
+  accepts only a string prompt (array prompts return HTTP 400), tokenizes it as raw text
+  without a chat template, and rejects `echo`/`logprobs`/`response_format`/`best_of` with 400
+  `unsupported_parameter`; reasoning is not surfaced in its `text`. `/v1/responses` is a
+  stateless subset documented in `docs/API.md`; stored responses/`previous_response_id`,
+  built-in tool types, vision/audio parts, and reasoning output items are not supported and
+  their known fields are rejected. Streaming `/v1/responses` emits the documented text events
+  plus function-call argument events when tools produce calls; it is covered by CPU unit tests
+  in `server/api_compat_tests.blood` and `server/ux_tests.blood`, not by the committed GPU
+  server E2E record. Long prompts are limited by `--ctx`/`--tail` and shared-prefix scheduling;
+  load, multi-client stress, and non-local deployment are not validated by the committed
+  server E2E record. The general server test suite covers the inherited LFM3 path and new
+  CPU-only consistency tests; Dory2 live E2E has its own script
+  (`bench/verify_dory2_server.py`).
 - **GPU test execution:** weight- and GPU-dependent Dory2 checks are evidence scripts, not
   runnable in a weightless CPU-only environment. Serialize GPU runs with `flock` as described
   in the README.

@@ -121,3 +121,56 @@ cache loader:
   (with `DORY2_MODEL` pointing at the Q4_K_M GGUF).
   The real model load was not run in this pass because `free -m` available memory was
   below the 4 GiB threshold; the Blood build and unit tests above passed.
+
+## UX/DX improvements (improve/ux commits 6177255, cfe7ba2, 1e9e380, 2027-01-01)
+
+CPU/build checks only (no GPU/model runs; existing Dory2 outputs, parity, weights, prompts
+and benchmark evidence were not modified):
+
+- `blood check`: PASS (`ok: check`).
+- `bash tools/build_vulkan.sh`: PASS (69 kernels -> `src/kernels/vulkan/vulkan_spirv.h`).
+- `blood test src -k lfm3 -k d1 --release`: 15/15 PASS.
+- `blood test src -k CLI --release`: 5/5 PASS (new `src/cli_tests.blood`: usage text,
+  argv-aware help detection, pre-GPU dory2 flag/model validation, dory2-agents validation).
+- `blood test src -k dory2_kv --release`: 5/5 PASS.
+- `blood test server -k "LFM3" --release`: 24/24 PASS (12 existing LFM3/compat tests plus
+  12 new tests in `server/ux_tests.blood`: server flag parsing/defaults, architecture flag
+  rejection, superset health schema, model objects and path-selected error envelopes,
+  unsupported OpenAI/Anthropic fields and tool choices, invalid-JSON/context error codes,
+  usage text, help/version detection, and count_tokens error shape).
+- `blood test server --release` without model weights: 44/50 pass; the 6 failures are the
+  fixture-dependent tests that need the ignored local `models/l32-1b-q4_0.gguf` tokenizer
+  fixture (not rerun with a fixture in this pass).
+- `blood build bcpp.main --release -o bcpp` and
+  `blood build llama_blood_server.main --release -o llama-blood-server`: PASS.
+- `bash tests/check_cli_usage.sh`: PASS (see below).
+- `python3 -m py_compile` on tracked Python files: PASS; `bash -n` on tracked shell scripts:
+  PASS.
+- `python3 tools/bullshit_scan.py --self-test`: PASS (22 fixture findings).
+- `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=47` (exit 0).
+
+Observed CLI/server behavior (offline, no GPU):
+
+- `./bcpp --help`, `./bcpp help`, `./bcpp` (no args), and every `bcpp COMMAND --help`
+  print usage to stdout with exit 0 and empty stderr; usage names the invoked `bcpp`
+  program and lists `selfcheck`, `info`, `tokenize`, `generate`, `agents`, `lfm3`,
+  `lfm3-agents`, `dory2`, `dory2-agents`, `d1`, and their flags (including `--no-persist`).
+- `./bcpp --version` prints `bcpp 0.1.0` to stdout exit 0; `./llama-blood-server --version`
+  prints `llama-blood-server 0.1.0` exit 0.
+- Invalid usage exits 2 on stderr with no stdout and no GPU/model work: for example
+  `bcpp dory2 MODEL --prompt x -n 8 --kv-mode bogus` reports the kv-mode error before
+  opening the model; missing prompt/file, `--loops 9`, invalid kv-quant, unknown flags,
+  and `bcpp nope` are similarly rejected. `bcpp dory2 --help` and
+  `bcpp dory2 MODEL --help` print Dory2 usage on stdout exit 0.
+- `llama-blood-server --help`/`help`/no-arg print server usage to stdout exit 0 with
+  default port 18091 and all common/generic/LFM3/Dory2 flags; unknown/mismatched options
+  exit 2 before GPU work.
+- `bash tests/check_lfm3_smoke.sh ./bcpp` now exits 2 with a clear MODEL-is-a-GGUF error
+  instead of treating the binary as a model; correct form is
+  `BCPP=./bcpp bash tests/check_lfm3_smoke.sh [MODEL]`.
+
+Metrics after these changes (`c950623`, scanner excluded unless noted): product source
+**41,582 LOC** (233 files), 5,978 LOC saved (12.57 percent), **1,156 LOC above** the
+40,426 target; including the 593-LOC scanner: **42,175 LOC** (234 files), 5,385 saved
+(11.32 percent), **1,749 LOC above** the target. README is 146 lines; Markdown total
+3,328 lines. No outputs, parity data, prompts, weights, or result JSONs were altered.
