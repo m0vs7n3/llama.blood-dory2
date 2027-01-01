@@ -180,6 +180,15 @@ pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
     if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
 }
 
+/// True when the request asks for the model's answer without a thinking block.
+pub fn thinking_off(h: Host, v: std.json.Value) -> bool fails { Refused } {
+    let quick = h.no_think
+    if field(v, "chat_template_kwargs") is .Some(k) {
+        if field(k, "enable_thinking") is .Some(_) { quick = !opt_bool(k, "enable_thinking")? }
+    }
+    quick
+}
+
 /// The longest run of bytes without a space, or of only spaces.
 priv fn longest_run(s: str) -> u64 {
     let best: u64 = 0
@@ -231,6 +240,19 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
     if no_think && h.style == bcpp.ChatStyle.ChatMl {
         bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
     }
+    if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+    ids
+}
+
+/// Prompt tokens for raw text completions: tokenizer encoding only, with no chat template.
+pub fn raw_prompt(h: Host, text: str) -> Vec<u32> fails { Refused } {
+    if text.is_empty() { fail bad("prompt must not be empty") }
+    let least = text.len() / h.widest
+    if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
+    let run = longest_run(text)
+    if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
+    let ids = h.tok.encode(text, h.tok.add_bos)
+    if ids.is_empty() { fail bad("prompt must not be empty") }
     if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
     ids
 }

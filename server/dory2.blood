@@ -12,8 +12,10 @@ priv const D2_MODELS: u32 = 1
 priv const D2_CHAT: u32 = 2
 priv const D2_MESSAGES: u32 = 3
 priv const D2_COUNT: u32 = 4
-priv const D2_PREFLIGHT: u32 = 5
-priv const D2_PREFLIGHTS: u32 = 4
+priv const D2_COMPLETIONS: u32 = 5
+priv const D2_RESPONSES: u32 = 6
+priv const D2_PREFLIGHT: u32 = 7
+priv const D2_PREFLIGHTS: u32 = 6
 
 pub struct Dory2Gen {
     pub id: u64
@@ -321,10 +323,15 @@ priv fn d2s_answer(mut en: Dory2Engine, meta: http.RequestMeta, req: http.Reques
         D2_HEALTH => lfm3_json(200, "{\"status\":\"ok\",\"architecture\":\"dory2\",\"model\":${quote(en.host.model)},\"loops\":${en.loops},\"kv_mode\":\"$mode_s\",\"kv_quant\":\"${en.kv_quant_name}\",\"kv_bytes\":${en.kv_bytes},\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps},\"prefix_cache_hits\":${en.cache_hits},\"prefix_cache_tokens\":${en.cache_tokens}}")
         D2_MODELS => lfm3_json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
         r if r >= D2_PREFLIGHT && r < D2_PREFLIGHT + D2_PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
-        D2_CHAT | D2_MESSAGES | D2_COUNT => try {
+        D2_CHAT | D2_MESSAGES | D2_COUNT | D2_COMPLETIONS | D2_RESPONSES => try {
             let v = parse_body(req.body_bytes())?
             let clock = std.perf.now_ns()
-            let a = if route == D2_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == D2_COUNT)? }
+            let a = match route {
+                D2_CHAT => openai_ask(en.host, v, clock)?,
+                D2_COMPLETIONS => openai_completions_ask(en.host, v, clock)?,
+                D2_RESPONSES => openai_responses_ask(en.host, v, clock)?,
+                _ => anthropic_ask(en.host, v, clock, route == D2_COUNT)?,
+            }
             if route == D2_COUNT {
                 lfm3_json(200, "{\"input_tokens\":${a.prompt.len()}}")
             } else {
@@ -351,8 +358,10 @@ pub layer ServerDory2(state: std.sync.Shared<std.sync.Mutex<Dory2Engine>>, acces
         b.add(.Post, "/v1/chat/completions", D2_CHAT)?
         b.add(.Post, "/v1/messages", D2_MESSAGES)?
         b.add(.Post, "/v1/messages/count_tokens", D2_COUNT)?
+        b.add(.Post, "/v1/completions", D2_COMPLETIONS)?
+        b.add(.Post, "/v1/responses", D2_RESPONSES)?
         let id = D2_PREFLIGHT
-        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/completions", "/v1/responses"] {
             b.add(.Options, p, id)?
             id += 1
         }

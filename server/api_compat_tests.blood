@@ -1,0 +1,307 @@
+/// Unit tests for the OpenAI `/v1/completions` and `/v1/responses` compatibility additions.
+/// They use a byte-level fake tokenizer, so no model file or GPU is needed.
+namespace llama_blood_server
+
+priv fn compat_tok(add_bos: bool) -> bcpp.Tokenizer {
+    let rank: Map<Vec<u8>, u32> = Map.new()
+    let vocab: Vec<Vec<u8>> = []
+    for b in 0u32..256 {
+        let key: Vec<u8> = [b.to_u8()]
+        rank.insert(key.clone(), b)
+        vocab.push(key)
+    }
+    let special: Vec<u32> = []
+    for name in [
+        "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
+        "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+        "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+    ] {
+        let id = vocab.len().to_u32()
+        vocab.push(std.bytes.of_str(name))
+        special.push(id)
+    }
+    bcpp.Tokenizer { rank: rank, vocab: vocab, special: special, bos: 256, eos: 258, add_bos: add_bos, max_digits: 3, tekken: false, eog: [] }
+}
+
+priv fn compat_d2_host() -> Host {
+    Host { tok: compat_tok(false), style: bcpp.ChatStyle.ChatMl, model: "dory2-test", no_think: false, ctx: 4096, widest: 128, backend: Backend.Dory2 }
+}
+
+priv fn compat_generic_host() -> Host {
+    Host { tok: compat_tok(true), style: bcpp.ChatStyle.Llama3, model: "test", no_think: false, ctx: 4096, widest: 128 }
+}
+
+priv fn compat_text(tok: bcpp.Tokenizer, ids: [u32]) -> str {
+    let d = bcpp.Utf8Decoder.new()
+    let s = d.push(tok.decode(ids))
+    s.push(d.finish())
+    s
+}
+
+priv fn compat_completions_says(h: Host, body: str) -> str {
+    try { let _a = openai_completions_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+priv fn compat_responses_says(h: Host, body: str) -> str {
+    try { let _a = openai_responses_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+}
+
+/// Every JSON value in a `data: {` line.
+priv fn compat_data_json(r: Reply) -> Vec<std.json.Value> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<std.json.Value> = []
+    for line in (r.out.to_str()?).lines() {
+        if line.starts_with("data: {") { out.push(std.json.Value.parse(line[6..line.len()].clone())?) }
+    }
+    out
+}
+
+/// Every SSE event name and its parsed JSON data, pairing `event:` with the next `data:`.
+priv fn compat_sse(r: Reply) -> (Vec<str>, Vec<std.json.Value>) fails { std.json.Bad, std.Malformed } {
+    let kinds: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    let pending: str = ""
+    for line in (r.out.to_str()?).lines() {
+        if line.starts_with("event: ") {
+            pending = line[7..line.len()].clone()
+        } else if line.starts_with("data: {") && !pending.is_empty() {
+            kinds.push(pending.clone())
+            vals.push(std.json.Value.parse(line[6..line.len()].clone())?)
+            pending = ""
+        }
+    }
+    (kinds, vals)
+}
+
+priv fn compat_at(v: std.json.Value, path: [str]) -> str {
+    let cur = v.clone()
+    for p in path {
+        if cur.is_array() { cur = cur.at(std.num.parse_u64(p) ?? 0) ?? std.json.Value.Null } else { cur = cur.get(p) ?? std.json.Value.Null }
+    }
+    cur.as_str() ?? cur.encode()
+}
+
+test "LFM3 server completions validate the documented fields and reject arrays" {
+    provide { std.sys.Host } {
+        let h = compat_generic_host()
+        assert compat_completions_says(h, "{\"prompt\":\"hi\"}") == "ok"
+        assert compat_completions_says(h, "{}") == "prompt is missing"
+        assert compat_completions_says(h, "{\"prompt\":3}") == "prompt must be a string"
+        assert compat_completions_says(h, "{\"prompt\":[\"a\",\"b\"]}") == "prompt must be a string; array prompts are not supported"
+        assert compat_completions_says(h, "{\"prompt\":\"\"}") == "prompt must not be empty"
+        assert compat_completions_says(h, "{") == "the body is not valid JSON"
+        assert compat_completions_says(h, "[]") == "the body must be a JSON object"
+        for extra in ["\"max_tokens\":0", "\"max_tokens\":-1", "\"max_tokens\":1.5", "\"temperature\":-1", "\"top_p\":2", "\"stop\":[1]", "\"stream\":1", "\"n\":2", "\"stream_options\":{\"include_usage\":\"yes\"}"] {
+            assert compat_completions_says(h, "{\"prompt\":\"hi\",$extra}") != "ok"
+        }
+        let a = openai_completions_ask(h, parse_body(std.bytes.of_str("{\"model\":\"m\",\"prompt\":\"Hello\",\"max_tokens\":7,\"temperature\":0.2,\"top_p\":0.9,\"stop\":[\"END\"],\"seed\":42,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"))?, 99)?
+        assert a.max_tokens == 7 && a.stream && a.usage && a.stops == ["END"]
+        assert a.sp.temperature == 0.2f32 && a.sp.top_p == 0.9f32 && a.sp.seed == 42
+        assert a.prompt == [256u32, 72, 101, 108, 108, 111]
+        assert a.tools == ToolStyle.Off && !a.enable_thinking
+        let on = openai_completions_ask(h, parse_body(std.bytes.of_str("{\"prompt\":\"hi\",\"chat_template_kwargs\":{\"enable_thinking\":true}}"))?, 1)?
+        assert on.enable_thinking
+        // Dory2 sampling defaults apply to the new routes too.
+        let d2 = compat_d2_host()
+        let da = openai_completions_ask(d2, parse_body(std.bytes.of_str("{\"prompt\":\"hi\"}"))?, 1)?
+        assert da.sp.temperature == 1.0f32 && da.sp.top_p == 0.95f32 && da.sp.top_k == 0
+        assert compat_completions_says(d2, "{\"prompt\":\"hi\",\"max_tokens\":1}") == "ok"
+    }
+}
+
+test "LFM3 server responses validate input and reuse the chat prompt builder" {
+    provide { std.sys.Host } {
+        let h = compat_d2_host()
+        assert compat_responses_says(h, "{\"input\":\"hi\"}") == "ok"
+        assert compat_responses_says(h, "{}") == "input is missing"
+        assert compat_responses_says(h, "{\"input\":3}") == "input must be a string or a list of message objects"
+        assert compat_responses_says(h, "{\"input\":[]}") == "input must not be empty"
+        assert compat_responses_says(h, "{\"input\":[3]}") == "input must hold message objects"
+        assert compat_responses_says(h, "{\"input\":[{\"role\":\"user\",\"content\":\"hi\",\"type\":\"function_call_output\"}]}").contains("is not supported, only message")
+        assert compat_responses_says(h, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\"}]}]}").contains("input_image is not supported")
+        assert compat_responses_says(h, "{\"input\":\"hi\",\"instructions\":5}") == "instructions must be a string"
+        assert compat_responses_says(h, "{\"input\":\"hi\",\"tools\":3}") == "tools must be a list"
+        assert compat_responses_says(h, "{\"input\":\"hi\",\"tools\":[{\"type\":\"web_search\"}]}").contains("web_search is not supported")
+        assert compat_responses_says(h, "{\"input\":\"hi\",\"tools\":[{\"type\":\"function\"}]}") == "name is missing"
+        for extra in ["\"max_output_tokens\":0", "\"max_tokens\":0", "\"temperature\":\"x\"", "\"top_p\":2", "\"stream\":1"] {
+            assert compat_responses_says(h, "{\"input\":\"hi\",$extra}") != "ok"
+        }
+        let a = openai_responses_ask(h, parse_body(std.bytes.of_str("{\"model\":\"m\",\"input\":\"hi\",\"instructions\":\"Be brief.\",\"max_output_tokens\":5,\"max_tokens\":9,\"temperature\":0.3,\"top_p\":0.8,\"stream\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"))?, 7)?
+        assert a.max_tokens == 5 && a.stream && !a.enable_thinking
+        assert a.sp.temperature == 0.3f32 && a.sp.top_p == 0.8f32 && a.sp.seed == 7
+        let prompt = compat_text(h.tok, a.prompt)
+        assert prompt.contains("<|im_start|>system\nBe brief.<|im_end|>")
+        assert prompt.contains("<|im_start|>user\nhi<|im_end|>")
+        assert prompt.ends_with("<|im_start|>assistant\n<think></think>")
+        // max_tokens is the fallback when max_output_tokens is absent.
+        let b = openai_responses_ask(h, parse_body(std.bytes.of_str("{\"input\":\"hi\",\"max_tokens\":9}"))?, 7)?
+        assert b.max_tokens == 9 && b.enable_thinking
+        assert compat_text(h.tok, b.prompt).ends_with("<|im_start|>assistant\n<think>\n")
+        // Array input accepts message objects, text parts, and developer/system roles.
+        let c = openai_responses_ask(h, parse_body(std.bytes.of_str("{\"input\":[{\"type\":\"message\",\"role\":\"system\",\"content\":\"S\"},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"D\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"a\"},{\"type\":\"output_text\",\"text\":\"b\"}]}]}"))?, 7)?
+        let ctext = compat_text(h.tok, c.prompt)
+        assert ctext.contains("<|im_start|>system\nS<|im_end|>")
+        assert ctext.contains("<|im_start|>system\nD<|im_end|>")
+        assert ctext.contains("<|im_start|>user\na\nb<|im_end|>")
+        // Flattened Responses function tools are converted to the chat tool shape.
+        let t = openai_responses_ask(h, parse_body(std.bytes.of_str("{\"input\":\"Weather?\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\"}}]}"))?, 7)?
+        assert t.tools == ToolStyle.Tagged && t.names == ["get_weather"]
+        assert compat_text(h.tok, t.prompt).contains("<function>\n<name>get_weather</name>")
+        // auto and none tool choices follow the chat parser: none skips the tool prompt.
+        let off = openai_responses_ask(h, parse_body(std.bytes.of_str("{\"input\":\"Weather?\",\"tool_choice\":\"none\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}]}"))?, 7)?
+        assert off.tools == ToolStyle.Off && off.names.is_empty()
+        // Generic Llama-style hosts still get a plain prompt and OpenAI default sampling.
+        let g = compat_generic_host()
+        let ga = openai_responses_ask(g, parse_body(std.bytes.of_str("{\"input\":\"hi\"}"))?, 5)?
+        assert ga.sp.temperature == 0.8f32 && ga.sp.top_p == 0.95f32 && ga.sp.seed == 5
+    }
+}
+
+test "LFM3 server completions replies have the documented shape and stream" {
+    let one = Reply.new(Api.Completions, false, false, "t", "m", 7, 5)
+    one.begin()
+    one.event(Ev.Think("hidden"))
+    one.event(Ev.Text("hi"))
+    one.made = 2
+    one.end(Finish.StopString("Z"))
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert compat_at(j, ["object"]) == "text_completion"
+    assert compat_at(j, ["id"]) == "cmpl-t"
+    assert compat_at(j, ["choices", "0", "text"]) == "hi"
+    assert compat_at(j, ["choices", "0", "finish_reason"]) == "stop"
+    assert compat_at(j, ["usage", "prompt_tokens"]) == "5"
+    assert compat_at(j, ["usage", "completion_tokens"]) == "2"
+    assert compat_at(j, ["usage", "total_tokens"]) == "7"
+    assert !one.out.to_str()?.contains("hidden")
+
+    let s = Reply.new(Api.Completions, true, true, "t", "m\"x", 7, 5)
+    s.begin()
+    s.event(Ev.Think("hidden"))
+    s.event(Ev.Text("a"))
+    s.event(Ev.Text("b"))
+    s.made = 2
+    s.end(Finish.Stop)
+    let v = compat_data_json(s)?
+    assert v.len() == 4
+    assert compat_at(v[0], ["object"]) == "text_completion"
+    assert compat_at(v[0], ["choices", "0", "text"]) == "a"
+    assert compat_at(v[1], ["choices", "0", "text"]) == "b"
+    assert compat_at(v[2], ["choices", "0", "finish_reason"]) == "stop"
+    assert compat_at(v[2], ["choices", "0", "text"]) == ""
+    assert compat_at(v[3], ["usage", "total_tokens"]) == "7"
+    assert compat_at(v[3], ["choices"]) == "[]"
+    assert v[0].get("choices")?.at(0)?.get("text")?.as_str() is .Some("a")
+    assert s.out.to_str()?.ends_with("data: [DONE]\n\n")
+    let plain = Reply.new(Api.Completions, true, false, "t", "m", 7, 5)
+    plain.event(Ev.Text("x"))
+    plain.made = 1
+    plain.end(Finish.Length)
+    let pv = compat_data_json(plain)?
+    assert pv.len() == 2
+    assert compat_at(pv[1], ["choices", "0", "finish_reason"]) == "length"
+    assert !plain.out.to_str()?.contains("\"usage\"")
+    let bad = Reply.new(Api.Completions, false, false, "t", "m", 7, 5)
+    bad.end(Finish.Error("boom"))
+    let bj = std.json.Value.parse(bad.out.to_str()?)?
+    assert compat_at(bj, ["error", "message"]) == "boom" && compat_at(bj, ["error", "param"]) == "null"
+}
+
+test "LFM3 server responses replies have the documented shape and streaming events" {
+    let one = Reply.new(Api.Responses, false, false, "t", "m", 7, 5)
+    one.begin()
+    assert one.out.len() == 0
+    one.event(Ev.Think("plan"))
+    one.event(Ev.Text("hi"))
+    one.made = 2
+    one.end(Finish.Stop)
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert compat_at(j, ["object"]) == "response"
+    assert compat_at(j, ["id"]) == "resp_t"
+    assert compat_at(j, ["status"]) == "completed"
+    assert compat_at(j, ["output", "0", "type"]) == "message"
+    assert compat_at(j, ["output", "0", "role"]) == "assistant"
+    assert compat_at(j, ["output", "0", "content", "0", "type"]) == "output_text"
+    assert compat_at(j, ["output", "0", "content", "0", "text"]) == "hi"
+    assert compat_at(j, ["output", "0", "content", "0", "annotations"]) == "[]"
+    assert compat_at(j, ["usage", "input_tokens"]) == "5"
+    assert compat_at(j, ["usage", "output_tokens"]) == "2"
+    assert compat_at(j, ["usage", "total_tokens"]) == "7"
+    assert !one.out.to_str()?.contains("plan")
+    let len = Reply.new(Api.Responses, false, false, "t", "m", 7, 5)
+    len.event(Ev.Text("x"))
+    len.made = 1
+    len.end(Finish.Length)
+    let lj = std.json.Value.parse(len.out.to_str()?)?
+    assert compat_at(lj, ["status"]) == "incomplete"
+    assert compat_at(lj, ["incomplete_details", "reason"]) == "max_output_tokens"
+
+    let s = Reply.new(Api.Responses, true, false, "t", "m\"x", 7, 5)
+    s.begin()
+    s.event(Ev.Think("plan"))
+    s.event(Ev.Text("a"))
+    s.event(Ev.Text("b"))
+    s.made = 2
+    s.end(Finish.Stop)
+    let (kinds, vals) = compat_sse(s)?
+    assert kinds == ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"]
+    assert vals.len() == 10
+    for i in 0u64..vals.len() {
+        assert compat_at(vals[i], ["type"]) == kinds[i]
+        assert compat_at(vals[i], ["sequence_number"]) == "${i}"
+    }
+    assert compat_at(vals[0], ["response", "object"]) == "response"
+    assert compat_at(vals[0], ["response", "status"]) == "in_progress"
+    assert compat_at(vals[2], ["item", "type"]) == "message"
+    assert compat_at(vals[3], ["part", "type"]) == "output_text"
+    assert compat_at(vals[4], ["delta"]) == "a" && compat_at(vals[5], ["delta"]) == "b"
+    assert compat_at(vals[6], ["text"]) == "ab"
+    assert compat_at(vals[7], ["part", "text"]) == "ab"
+    assert compat_at(vals[8], ["item", "status"]) == "completed"
+    assert compat_at(vals[9], ["response", "status"]) == "completed"
+    assert compat_at(vals[9], ["response", "output", "0", "content", "0", "text"]) == "ab"
+    assert compat_at(vals[9], ["response", "usage", "total_tokens"]) == "7"
+    assert compat_at(vals[9], ["response", "model"]) == "m\"x"
+    assert !s.out.to_str()?.contains("plan")
+}
+
+test "LFM3 server middleware, model errors, and existing API shapes stay unchanged" {
+    // Host, Origin, and Content-Type checks keep their status and OpenAI error shape.
+    let a = Access { port: 8080, origins: ["https://ok.test"] }
+    match refuse(a, .Some("127.0.0.1:8080"), .Some("https://ok.test"), true, .Some("application/json")) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match refuse(a, .Some("evil.test"), .None, false, .None) {
+        .Some(r) => {
+            assert r.status == 403
+            let e = std.json.Value.parse(error_json(Api.OpenAi, 403, r.message))?
+            assert compat_at(e, ["error", "type"]) == "invalid_request_error" && compat_at(e, ["error", "param"]) == "null"
+        }
+        .None => assert false
+    }
+    match refuse(a, .Some("localhost:8080"), .None, true, .Some("text/plain")) {
+        .Some(r) => assert r.status == 415
+        .None => assert false
+    }
+    // New routes use the OpenAI error object shape; Anthropic keeps its own shape.
+    assert error_json(Api.Completions, 400, "bad") == error_json(Api.OpenAi, 400, "bad")
+    assert error_json(Api.Responses, 500, "bad") == error_json(Api.OpenAi, 500, "bad")
+    assert error_json(Api.Completions, 400, "bad").contains("\"param\":null")
+    assert error_json(Api.Completions, 400, "bad").contains("\"code\":null")
+    assert error_json(Api.Anthropic, 400, "bad").contains("\"type\":\"error\"")
+    // Existing chat and messages stream shapes still use their documented objects.
+    let chat = Reply.new(Api.OpenAi, true, true, "t", "m", 7, 5)
+    chat.begin()
+    chat.event(Ev.Text("hi"))
+    chat.made = 1
+    chat.end(Finish.Stop)
+    let cv = compat_data_json(chat)?
+    assert compat_at(cv[0], ["object"]) == "chat.completion.chunk"
+    assert chat.out.to_str()?.ends_with("data: [DONE]\n\n")
+    let msg = Reply.new(Api.Anthropic, true, false, "t", "m", 7, 5)
+    msg.begin()
+    msg.event(Ev.Text("hi"))
+    msg.made = 1
+    msg.end(Finish.Stop)
+    let (ak, _av) = compat_sse(msg)?
+    assert ak == ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+}
