@@ -213,7 +213,8 @@ priv fn Dory2Engine.step_one(mut en: Dory2Engine, id: u64) needs { bcpp.GpuSys, 
         if !en.cache_dir.is_empty() && plen > 1 {
             let key_q = en.kv_quant | (if en.kv_box_prune { 256u32 } else { 0u32 })
             let key = bcpp.dory2_prefix_key(en.model_id, en.loops, en.last_loop, key_q, en.gens[i].prompt[0..plen - 1])
-            let loaded = bcpp.dory2_cache_load(en.cache_dir, key)
+            let spec = en.gr.cache_spec()
+            let loaded = bcpp.dory2_cache_load_checked(en.cache_dir, key, spec, (plen - 1).to_u32())
             if loaded.hit {
                 let err = try { en.gr.import_state(loaded.payload.view_of())?; "" } catch { bcpp.GpuError { message } => message }
                 if err.is_empty() {

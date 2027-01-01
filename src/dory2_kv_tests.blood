@@ -70,7 +70,7 @@ priv fn d2k_time(ns: i64) -> std.sys.FileTime {
 
 pub test "dory2_kv save and checked load verify state and permissions" {
     provide { GpuSys, std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        let tmp = std.test.TempDir.with_prefix("dory2kv-save")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = tmp.join("cache")?
         let spec = d2k_spec()
@@ -97,7 +97,7 @@ pub test "dory2_kv save and checked load verify state and permissions" {
 
 pub test "dory2_kv eviction only deletes canonical cache files" {
     provide { GpuSys, std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        let tmp = std.test.TempDir.with_prefix("dory2kv-evict")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = tmp.join("cache")?
         let spec = d2k_spec()
@@ -207,7 +207,7 @@ pub test "dory2_kv rejects symlinks and traversal in cache paths" {
 
 pub test "dory2_kv rejects forged pos config length digest and oversized files" {
     provide { GpuSys, std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        let tmp = std.test.TempDir.with_prefix("dory2kv-forged")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = tmp.join("cache")?
         let spec = d2k_spec()
