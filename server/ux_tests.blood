@@ -5,20 +5,22 @@ namespace llama_blood_server
 priv fn ux_tok(add_bos: bool) -> bcpp.Tokenizer {
     let rank: Map<Vec<u8>, u32> = Map.new()
     let vocab: Vec<Vec<u8>> = []
-    for b in 0u32..256 {
-        let key: Vec<u8> = [b.to_u8()]
-        rank.insert(key.clone(), b)
-        vocab.push(key)
+    let byte_id: u32 = 0
+    while byte_id < 256u32 {
+        let one: Vec<u8> = [byte_id.to_u8()]
+        rank.insert(one.clone(), byte_id)
+        vocab.push(one)
+        byte_id += 1
     }
     let special: Vec<u32> = []
-    for name in [
+    for tok_name in [
         "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
         "<|im_start|>", "<|im_end|>", "<think>", "</think>",
         "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
     ] {
-        let id = vocab.len().to_u32()
-        vocab.push(std.bytes.of_str(name))
-        special.push(id)
+        let sid = vocab.len().to_u32()
+        vocab.push(std.bytes.of_str(tok_name))
+        special.push(sid)
     }
     bcpp.Tokenizer { rank: rank, vocab: vocab, special: special, bos: 256, eos: 258, add_bos: add_bos, max_digits: 3, tekken: false, eog: [] }
 }
