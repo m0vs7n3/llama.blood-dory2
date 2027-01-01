@@ -53,15 +53,16 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   `.blood/`). The exact counting command is in the provenance section of
   [PONYTAIL_REPORT](archive/PONYTAIL_REPORT.md).
 - **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
-  47,560 LOC; the current tree (`c950623`) is **41,582 LOC** (233 files). That saves
-  **5,978 LOC (12.57%)**, which is **1,156 LOC above** the -15% target of 40,426 LOC. The
+  47,560 LOC; the current tree (`3a02b8c`) is **41,872 LOC** (233 files). That saves
+  **5,688 LOC (11.96%)**, which is **1,446 LOC above** the -15% target of 40,426 LOC. The
   `/v1/completions` and `/v1/responses` extension added 623 source LOC (moving this scope
   from below target to above it), the cache/script security hardening plus checked
-  server loader and Vulkan fixes added 618 LOC, and the UX/DX CLI/server/API changes plus
-  new tests and the removed legacy bench harness added a net 517 LOC.
+  server loader and Vulkan fixes added 618 LOC, the UX/DX CLI/server/API changes plus
+  new tests and the removed legacy bench harness added a net 517 LOC, and the request
+  structural-limits validation plus boundary tests added 290 net LOC.
 - **Full tree including the mandated scanner:** `tools/bullshit_scan.py` is 593 LOC;
-  the complete source count is **42,175 LOC** (234 files). That saves **5,385 LOC (11.32%)**,
-  which is **1,749 LOC above** the 40,426 LOC target. Neither scope meets the -15% target now;
+  the complete source count is **42,465 LOC** (234 files). That saves **5,095 LOC (10.71%)**,
+  which is **2,039 LOC above** the 40,426 LOC target. Neither scope meets the -15% target now;
   the code was kept rather than trimming tests or features to hide the gap. The earlier
   pre-extension tree also missed the scanner-inclusive target; these changes make the gap
   larger, not smaller.
@@ -97,8 +98,10 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   server E2E record. Long prompts are limited by `--ctx`/`--tail` and shared-prefix scheduling;
   load, multi-client stress, and non-local deployment are not validated by the committed
   server E2E record. The general server test suite covers the inherited LFM3 path and new
-  CPU-only consistency tests; Dory2 live E2E has its own script
-  (`bench/verify_dory2_server.py`).
+  CPU-only consistency tests, including the documented structural request limits
+  (messages, tools, content parts, tool calls, stop-string length, tool metadata/argument
+  JSON sizes) covered at their boundaries in `server/ux_tests.blood`; Dory2 live E2E has
+  its own script (`bench/verify_dory2_server.py`).
 - **GPU test execution:** weight- and GPU-dependent Dory2 checks are evidence scripts, not
   runnable in a weightless CPU-only environment. Serialize GPU runs with `flock` as described
   in the README.

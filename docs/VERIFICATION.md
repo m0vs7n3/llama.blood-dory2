@@ -174,3 +174,35 @@ Metrics after these changes (`c950623`, scanner excluded unless noted): product 
 40,426 target; including the 593-LOC scanner: **42,175 LOC** (234 files), 5,385 saved
 (11.32 percent), **1,749 LOC above** the target. README is 146 lines; Markdown total
 3,328 lines. No outputs, parity data, prompts, weights, or result JSONs were altered.
+
+## Request structural limits (improve/request-limits commit 3a02b8c, 2027-01-01)
+
+CPU-only, offline verification (no GPU/model runs; shaders, Vulkan, model outputs,
+weights, parity data, prompts, and benchmark JSON were not modified):
+
+- `blood check`: PASS (`ok: check`).
+- `bash tools/build_vulkan.sh`: PASS (69 kernels -> `src/kernels/vulkan/vulkan_spirv.h`).
+- `blood test src -k lfm3 -k d1 --release`: 15/15 PASS.
+- `blood test src -k CLI --release`: 5/5 PASS.
+- `blood test src -k dory2_kv --release`: 5/5 PASS.
+- `blood test server -k "LFM3" --release`: 30/30 PASS (24 baseline plus 6 new
+  `server/ux_tests.blood` tests covering stop-string length/count, message/input counts
+  and instructions, content part counts, tool counts/names/descriptions, per-tool and
+  total tool JSON size, tool call counts, and argument JSON boundaries on chat,
+  completions, responses, and messages parsers; `count_tokens` shares `anthropic_ask`).
+- `blood test server --release` without model weights: 50/56 pass; the 6 failures are the
+  same fixture-dependent tests that need the ignored local `models/l32-1b-q4_0.gguf`
+  tokenizer fixture and were not rerun with a fixture.
+- `blood build bcpp.main --release -o bcpp` and
+  `blood build llama_blood_server.main --release -o llama-blood-server`: PASS.
+- `BCPP=./bcpp SERVER_BIN=./llama-blood-server bash tests/check_cli_usage.sh`: PASS.
+- `python3 -m py_compile` on tracked Python files (44 files): PASS; `bash -n` on tracked
+  shell scripts (12 files): PASS.
+- `python3 tools/bullshit_scan.py --self-test`: PASS (`self-test OK (22 fixture findings)`).
+- `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=47` (exit 0).
+- Limits documented in `docs/API.md` and `README.md`; violations return 400 validation
+  errors with stable messages and the existing OpenAI/Anthropic envelopes (`code:null`
+  on OpenAI routes). The implementation added 290 net product source LOC (now 41,872 LOC
+  in 233 files, 5,688 saved / 11.96 percent, 1,446 above the 40,426 target; scanner
+  inclusive 42,465 LOC in 234 files, 5,095 saved / 10.71 percent, 2,039 above target);
+  README is 146 lines; Markdown total 3,394 lines.

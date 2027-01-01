@@ -3,13 +3,14 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `4415d66`; final source commit `c950623` on branch
-  `improve/ux` (builds on the integrated `/v1/completions` and `/v1/responses` routes,
-  cache path/permission/symlink/state validation with tests, hardened model helper scripts,
-  checked cache loader, and Vulkan descriptor-range/host-mmap fix, and adds clean CLI
+  W0 reference commit `4415d66`; final source commit `3a02b8c` on branch
+  `improve/request-limits` (builds on the integrated `/v1/completions` and `/v1/responses`
+  routes, cache path/permission/symlink/state validation with tests, hardened model helper
+  scripts, checked cache loader, and Vulkan descriptor-range/host-mmap fix, clean CLI
   help/usage/version and pre-GPU validation, consistent server flags/health/routes/error
-  codes, server and CLI tests, a documented API subset, and the deprecated bench stub;
-  this docs commit does not change source counts).
+  codes, server and CLI tests, a documented API subset, the deprecated bench stub, and
+  structural request limits with boundary tests on all POST routes; the docs commit does
+  not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
   `.sh` files plus `Makefile` and `CMakeLists.txt`, excluding generated,
@@ -53,33 +54,34 @@ PY
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 47,560 LOC | 41,582 LOC |
-| Hand-written LOC incl. scanner (234 files, final tree) | 47,560 LOC | 42,175 LOC (11.32% saved — 1,749 LOC above -15% target) |
+| Hand-written LOC | 47,560 LOC | 41,872 LOC |
+| Hand-written LOC incl. scanner (234 files, final tree) | 47,560 LOC | 42,465 LOC (10.71% saved — 2,039 LOC above -15% target) |
 | Source files | 199 | 233 |
 | README lines | 220 lines | 146 lines |
-| All Markdown lines | 2,225 lines | 3,328 lines |
+| All Markdown lines | 2,225 lines | 3,394 lines |
 | Duplicate function groups / raw repeated-body lines | 70 / 3,124 | 32 / 164 |
 | Repeated 5-line windows / upper duplicate lines | 877 / 37,260 | 202 / 4,085 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.4 percent | 5.5 percent |
 
-Saved 5,978 LOC (12.57% of baseline), 1,156 LOC above the target. Status:
+Saved 5,688 LOC (11.96% of baseline), 1,446 LOC above the target. Status:
 **MISS** under the product-source scope (623 LOC added by the server API extension,
 618 LOC by the cache/script security hardening, checked server loader, and Vulkan fixes,
-and a net 517 LOC for the UX/DX CLI/server/API extensions, tests, and API documentation
-moved it from below target to 1,156 LOC above it). Including the mandated 593-LOC audit
-scanner, the final tree is 42,175 LOC (11.32% saved), 1,749 LOC above the target —
-**misses -15% in both scopes**; no tests or features were trimmed to hide the gap.
+a net 517 LOC for the UX/DX CLI/server/API extensions, tests, and API documentation, and
+290 net LOC for the structural request limits and boundary tests moved it from below
+target to 1,446 LOC above it). Including the mandated 593-LOC audit scanner, the final
+tree is 42,465 LOC (10.71% saved), 2,039 LOC above the target — **misses -15% in both
+scopes**; no tests or features were trimmed to hide the gap.
 
 Verification evidence retained: 2/2 Dory2 chat/sampling unit tests, 15/15 LFM3/d1
 Blood unit tests from the fast filter, 5/5 CLI usage/validation unit tests, 5/5 Dory2 KV
-cache unit tests, 24/24 filtered server tests (12 existing LFM3/compat tests plus 12 new
-UX/API consistency tests), shell CLI usage checks PASS, 56/60 oracle prompts exact,
-32/32 agent parity tokens exact, 6/6 generated-code assertions, and 12/12 tokenizer
-cases (see `docs/VERIFICATION.md` and `README.md`). The full weightless server suite
-reports 44/50 without the ignored `models/l32-1b-q4_0.gguf` fixture (6 fixture-dependent
-tests); it was not rerun with a fixture.
+cache unit tests, 30/30 filtered server tests (24 baseline including 12 UX/API
+consistency tests plus 6 new request-limit tests), shell CLI usage checks PASS, 56/60
+oracle prompts exact, 32/32 agent parity tokens exact, 6/6 generated-code assertions,
+and 12/12 tokenizer cases (see `docs/VERIFICATION.md` and `README.md`). The full
+weightless server suite reports 50/56 without the ignored `models/l32-1b-q4_0.gguf`
+fixture (6 fixture-dependent tests); it was not rerun with a fixture.
 
 ## Largest final files (W0 -> final)
 
@@ -104,8 +106,9 @@ The four files over the 1,500-line review threshold are justified in
   path/permission/symlink/state validation with CPU tests and hardened model helper scripts
   plus the Vulkan descriptor-range/host-mmap fix (618 net product LOC), plus the UX/DX
   CLI help/validation, server flags/health/routes/errors, 17 new unit tests, shell usage
-  checks, and API docs (net 515 product LOC, including removing the stale bench harness);
-  these extensions move further above the -15% LOC target; removed
+  checks, and API docs (net 515 product LOC, including removing the stale bench harness),
+  plus structural request limits and boundary tests on all POST routes (290 net product
+  LOC); these extensions move further above the -15% LOC target; removed
   the tracked upstream demo GIF and non-source upstream API
   dumps; scrubbed local paths from scripts/results; rewrote README for Dory2;
   added architecture/verification/allowlist/known-limits docs and Dory2 parity

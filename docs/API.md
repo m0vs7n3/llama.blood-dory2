@@ -100,8 +100,9 @@ All three backends emit the same superset fields via `health_json`:
   route. Sampling fields: `temperature` 0..100, `top_p`/`min_p` 0..1, `top_k` whole
   number >= 0, `repeat_penalty` > 0, `seed` integer (absent/negative uses the
   request clock; the clock also seeds sampling when omitted). `stop` accepts a
-  string or list of up to 16 strings (empty strings ignored). `max_tokens`/limits
-  must be whole numbers >= 1 when present; omitted means "as many as fit".
+  string or list of up to 16 strings (empty strings ignored; each string at most
+  1024 bytes). `max_tokens`/limits must be whole numbers >= 1 when present; omitted
+  means "as many as fit". Structural limits apply to every POST route (below).
 - Sampling defaults by backend: generic Llama/Qwen = temperature 0.8, top-k 40,
   top-p 0.95, min-p 0.05, repeat penalty 1.0; LFM3 chat = temperature 0.1, top-k 50,
   top-p 0.95, min-p 0.0, repeat penalty 1.1; Dory2 = temperature 1.0, top-k 0
@@ -110,6 +111,33 @@ All three backends emit the same superset fields via `health_json`:
   rejected before tokenization where possible, and again after tokenization.
 - Known unsupported fields are rejected with 400 `unsupported_parameter` instead of
   being ignored silently; truly unknown fields are ignored for client compatibility.
+
+## Structural request limits
+
+The parsers validate list counts and per-item metadata on `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses`, `/v1/messages`, and `/v1/messages/count_tokens`
+before tokenization or generation. Violations return HTTP 400 with the route's normal
+validation envelope (OpenAI: `type:"invalid_request_error"`, `code:null`, `param:null`;
+Anthropic: `type:"invalid_request_error"`), and the message names the limit. They are
+defense-in-depth bounds on parser/prompt-builder work; free-form text is still bounded
+by the 16,777,216-byte body cap and the context-length checks.
+
+| Limit | Value |
+|---|---|
+| Messages / Responses items / rendered messages per request (includes `system`, `instructions`, and expanded Anthropic `tool_result` messages) | 2048 |
+| Tool definitions (`tools`) per request | 128 |
+| Content parts or blocks per `content`/`system` array (OpenAI parts, Responses parts, Anthropic blocks and `tool_result` content) | 256 |
+| Tool calls per request and per assistant `tool_calls` array (OpenAI `tool_calls` entries, Anthropic `tool_use` blocks) | 128 |
+| Stop strings/sequences (`stop` / `stop_sequences`) | 16 items, each at most 1024 bytes |
+| Tool/function name (`name`) | 64 bytes |
+| Tool description (`description`, must be a string when present) | 4096 bytes |
+| Tool call arguments / Anthropic `tool_use.input` serialized JSON | 65536 bytes |
+| Each serialized tool definition JSON | 65536 bytes |
+| All serialized tool definitions JSON per request | 262144 bytes |
+
+`tool_choice:"none"` / `{"type":"none"}` still validates provided tools (count, names,
+descriptions, and JSON size) even though they are not rendered into the prompt. Limit
+violations, like other field validation errors, keep `code:null` on OpenAI routes.
 
 ## `POST /v1/chat/completions`
 
