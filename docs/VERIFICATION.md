@@ -57,3 +57,27 @@ CPU golden bridge vs Vulkan bridge, deterministic inputs; comparator wired in
   RSS 4,255 MiB). Committed JSON records the same KV/capacity/cosine figures.
 - `m4_speculative`: 55/60 exact; self-speculation measured slower than reference (not a speed
   feature; committed `dory2_m4_speculative.json`).
+
+## Server API extension (improve/server-api commit 831f645, 2027-01-01)
+
+CPU/build checks only (no GPU/model runs) on the new OpenAI-compatible routes:
+
+- `blood check`: PASS (`ok: check`).
+- `blood test src -k lfm3 -k d1 --release`: 15/15 PASS.
+- `blood test server -k "LFM3" --release`: 12/12 PASS (7 existing LFM3 tests plus 5
+  new `server/api_compat_tests.blood` tests covering `/v1/completions` and
+  `/v1/responses` validation, non-stream/stream shapes, middleware/error shapes, and
+  Dory2/reasoning flags).
+- `blood test server --release` with the ignored local `models/l32-1b-q4_0.gguf`
+  tokenizer fixture: 38/38 PASS.
+- `blood build bcpp.main --release -o bcpp` and
+  `blood build llama_blood_server.main --release -o llama-blood-server`: PASS.
+- `bash tools/build_vulkan.sh`: PASS (69 kernels -> `src/kernels/vulkan/vulkan_spirv.h`).
+- `python3 -m py_compile` on tracked Python files: PASS.
+- `python3 tools/bullshit_scan.py --self-test`: PASS.
+- `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=49` (exit 0).
+- `/v1/completions` is documented as string prompt only (array prompts return HTTP 400),
+  raw tokenizer prompt without chat template; `/v1/responses` is a stateless text/tools
+  subset. Streaming event names and request validation are unit-tested; no new GPU E2E
+  recording was made for these routes. Existing Dory2 loop/KV/thinking and model
+  outputs/weights/parity data are unchanged.

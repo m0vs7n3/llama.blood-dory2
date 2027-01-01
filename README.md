@@ -85,7 +85,13 @@ python3 tools/inspect_dory2_gguf.py models/Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf 
   --kv-quant turbo3 --kv-cache-dir .tmp/dory2-cache
 ```
 
-The server listens on `127.0.0.1` and dispatches by GGUF architecture (`dory2` uses `server/dory2.blood`; LFM3 uses the inherited path). Supported routes include OpenAI chat completions and Anthropic messages/count_tokens with SSE streaming and tool calls. Use `--kv-box-prune` to enable Turbo3 box pruning, `--kv-cache-dir`/`--kv-cache-size` for the SSD prefix cache, and `--allow-origin` for browser clients.
+The server listens on `127.0.0.1` and dispatches by GGUF architecture (`dory2` uses `server/dory2.blood`; LFM3 uses the inherited path). Routes are `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/completions`, and `/v1/responses` (POST routes also have OPTIONS preflight). All generation routes use the same scheduler, KV/prefix cache, SSE streaming, and Dory2/LFM3 engines; the Dory2 loop/KV flags are unchanged. Use `--kv-box-prune` to enable Turbo3 box pruning, `--kv-cache-dir`/`--kv-cache-size` for the SSD prefix cache, and `--allow-origin` for browser clients.
+
+### OpenAI compatibility subset
+
+- `POST /v1/completions` accepts `{model, prompt (string), max_tokens, temperature, top_p, stop, seed, stream, stream_options}`. `prompt` is tokenized as raw text with the model tokenizer (no chat template; use `/v1/chat/completions` for chat). Array prompts are rejected with HTTP 400 `prompt must be a string; array prompts are not supported`. Non-stream replies use `object: "text_completion"` with `choices[0].text`, `finish_reason`, and `usage`; streams send `text_completion` chunks, an optional `usage` chunk when `stream_options.include_usage` is true, then `[DONE]`. Only visible text is returned in `text`; reasoning is not exposed there.
+- `POST /v1/responses` accepts the subset `{model, input (string or list of message objects), instructions, max_output_tokens/max_tokens, temperature, top_p, stream, tools}`. Input message roles are `system`/`developer`/`user`/`assistant` with string or text-part content (`text`, `input_text`, `output_text`); `instructions` becomes a system message. Function tools are converted to the chat tool prompt; other tool types are rejected with HTTP 400. Non-stream replies use `object: "response"` with an assistant message output item (`output[0].content[0].type == "output_text"`) and usage; tool calls appear as `function_call` output items. Streaming emits `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `response.output_text.done`, `response.content_part.done`, `response.output_item.done`, and `response.completed` (plus `response.function_call_arguments.delta`/`done` for tool calls). Reasoning/thinking content is not included in Responses output text.
+- Both routes return the existing OpenAI error shape `{"error":{"message","type","param","code"}}` with HTTP 400 for bad requests, and share Host/Origin/Content-Type checks with the existing routes. They are covered by CPU unit tests (`server/api_compat_tests.blood`), not by a new GPU E2E recording.
 
 ## Tests and benchmarks
 
@@ -125,7 +131,7 @@ GPU runs must be serialized: wrap model/GPU commands in `flock` against a shared
 - Greedy oracle parity is high but not universal (see table above); do not assume bit-exact output for all prompts.
 - Turbo3 KV is lossy (cosine similarity 0.992788 vs FP16 in the committed test) and opt-in; use FP16 or `q8_0` when accuracy matters.
 - Self-speculative decoding is present for experiments but measured slower than the baseline in `bench/results/dory2_m4_speculative.json`.
-- Server and CLI run one model per process; the server has no TLS/auth layer and binds localhost only.
+- Server and CLI run one model per process; the server has no TLS/auth layer and binds localhost only. `/v1/completions` does not support array prompts, echo/logprobs, or chat-template formatting; `/v1/responses` is a stateless text/tools subset (no stored responses, `previous_response_id`, built-in tools, vision/audio, or surfaced reasoning items).
 
 ## Docs, license, credits
 

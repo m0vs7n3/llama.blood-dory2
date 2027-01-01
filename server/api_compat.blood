@@ -1,0 +1,247 @@
+/// OpenAI-compatible legacy `/v1/completions` and the Responses API subset `/v1/responses`.
+/// They share the request parser, prompt builder, scheduler, and Dory2/LFM3 engines; only the
+/// JSON shapes and SSE events differ from the chat routes.
+namespace llama_blood_server
+
+/// Checks a `/v1/completions` body and builds a raw prompt (no chat template).
+pub fn openai_completions_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
+    let .Some(p) = field(v, "prompt") else { fail bad("prompt is missing") }
+    let .Some(prompt) = p.as_str() else {
+        if p.is_array() { fail bad("prompt must be a string; array prompts are not supported") }
+        fail bad("prompt must be a string")
+    }
+    if opt_count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
+    let usage = false
+    if field(v, "stream_options") is .Some(o) { usage = opt_bool(o, "include_usage")? }
+    // Raw completions have no chat template: show generated text as-is unless asked otherwise.
+    let think = false
+    if field(v, "chat_template_kwargs") is .Some(k) {
+        if field(k, "enable_thinking") is .Some(_) { think = opt_bool(k, "enable_thinking")? }
+    }
+    Ask {
+        prompt: raw_prompt(h, prompt)?,
+        max_tokens: opt_count(v, "max_tokens")?,
+        sp: sampling(v, clock, sampling_defaults(h))?,
+        stops: stop_list(v, "stop")?,
+        stream: opt_bool(v, "stream")?,
+        usage: usage,
+        tools: ToolStyle.Off,
+        names: [],
+        enable_thinking: think,
+    }
+}
+
+/// Text of a Responses `content` value: a string, null, or a list of text parts.
+priv fn responses_text_of(content: std.json.Value) -> str fails { Refused } {
+    if content.is_null() { return "" }
+    if content.as_str() is .Some(s) { return s }
+    if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    let out: str = ""
+    for i in 0u64..content.len() {
+        let .Some(p) = content.at_view(i) else { break }
+        let kind = need_str(p, "type")?
+        if kind != "text" && kind != "input_text" && kind != "output_text" {
+            fail bad("content of type $kind is not supported, only text")
+        }
+        if i > 0 { out.push("\n") }
+        out.push(need_str(p, "text")?)
+    }
+    out
+}
+
+/// One Responses tool as the OpenAI chat tool shape used by the chat templates.
+priv fn responses_tool(t: std.json.Value, name: str) -> std.json.Value {
+    if field(t, "function") is .Some(_) { return t.clone() }
+    let f = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    f.push("name", std.json.Value.Str(name.clone()))
+    if field(t, "description") is .Some(d) { f.push("description", d) }
+    if field(t, "parameters") is .Some(p) { f.push("parameters", p) }
+    let wrap = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    wrap.push("type", std.json.Value.Str("function"))
+    wrap.push("function", (move f).finish())
+    (move wrap).finish()
+}
+
+/// Checks a `/v1/responses` body and builds the equivalent chat prompt.
+pub fn openai_responses_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
+    let tools: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    let off = if field(v, "tool_choice") is .Some(c) { c.as_str() is .Some("none") } else { false }
+    if field(v, "tools") is .Some(list) {
+        if !list.is_array() { fail bad("tools must be a list") }
+        for i in 0u64..list.len() {
+            let .Some(t) = list.at_view(i) else { break }
+            let name: str = ""
+            if field(t, "function") is .Some(f) {
+                name = need_str(f, "name")?
+                if off { continue }
+                tools.push(t.to_owned())
+            } else {
+                if field(t, "type") is .Some(k) {
+                    let .Some(kind) = k.as_str() else { fail bad("tool type must be a string") }
+                    if kind != "function" { fail bad("tool type $kind is not supported, only function") }
+                }
+                name = need_str(t, "name")?
+                if off { continue }
+                tools.push(responses_tool(t, name))
+            }
+            names.push(name)
+        }
+    }
+    let msgs: Vec<bcpp.ChatMsg> = []
+    if field(v, "instructions") is .Some(ins) {
+        let .Some(s) = ins.as_str() else { fail bad("instructions must be a string") }
+        if !s.is_empty() { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: s }) }
+    }
+    let .Some(input) = field(v, "input") else { fail bad("input is missing") }
+    if input.as_str() is .Some(s) {
+        msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.User, text: s })
+    } else if input.is_array() {
+        if input.len() == 0 { fail bad("input must not be empty") }
+        for i in 0u64..input.len() {
+            let .Some(item) = input.at_view(i) else { break }
+            if !item.is_object() { fail bad("input must hold message objects") }
+            if field(item, "type") is .Some(t) {
+                let .Some(kind) = t.as_str() else { fail bad("input item type must be a string") }
+                if kind != "message" { fail bad("input item type $kind is not supported, only message") }
+            }
+            let role = need_str(item, "role")?
+            let text: str = ""
+            if field(item, "content") is .Some(c) { text = responses_text_of(c)? }
+            match role {
+                "system" | "developer" => msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text }),
+                "user" => msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text }),
+                "assistant" => msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h, text) }),
+                _ => fail bad("unknown message role $role"),
+            }
+        }
+    } else {
+        fail bad("input must be a string or a list of message objects")
+    }
+    let max = opt_count(v, "max_output_tokens")?
+    if max == 0 { max = opt_count(v, "max_tokens")? }
+    let quick = thinking_off(h, v)?
+    Ask {
+        prompt: build_prompt(h, msgs, tools, quick)?,
+        max_tokens: max,
+        sp: sampling(v, clock, sampling_defaults(h))?,
+        stops: stop_list(v, "stop")?,
+        stream: opt_bool(v, "stream")?,
+        usage: false,
+        tools: tool_style(h.style, tools.len()),
+        names: names,
+        enable_thinking: !quick,
+    }
+}
+
+priv fn completion_chunk(mut r: Reply, choices: str, usage: str) {
+    r.out.push_str("data: {\"id\":\"cmpl-${r.tag}\",\"object\":\"text_completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[$choices]$usage}\n\n")
+}
+
+pub fn completion_text(mut r: Reply, s: str) {
+    completion_chunk(mut r, "{\"text\":${quote(s)},\"index\":0,\"logprobs\":null,\"finish_reason\":null}", "")
+}
+
+pub fn completion_end(mut r: Reply, why: Finish) {
+    let reason: str = match why {
+        .Stop | .StopString(_) => "stop",
+        .Length => "length",
+        .Error(message) => {
+            let e = error_json(Api.OpenAi, 500, message)
+            r.out.push_str(if r.stream { "data: $e\n\ndata: [DONE]\n\n" } else { e })
+            return
+        }
+    }
+    let usage = "{\"prompt_tokens\":${r.prompt_tokens},\"completion_tokens\":${r.made},\"total_tokens\":${r.prompt_tokens + r.made}}"
+    if r.stream {
+        completion_chunk(mut r, "{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"$reason\"}", "")
+        if r.usage { completion_chunk(mut r, "", ",\"usage\":$usage") }
+        r.out.push_str("data: [DONE]\n\n")
+        return
+    }
+    r.out.push_str("{\"id\":\"cmpl-${r.tag}\",\"object\":\"text_completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"text\":${quote(r.text)},\"index\":0,\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
+}
+
+pub fn response_event(mut r: Reply, kind: str, rest: str) {
+    let seq = r.rseq
+    r.rseq += 1
+    r.out.push_str("event: $kind\ndata: {\"type\":\"$kind\",\"sequence_number\":$seq$rest}\n\n")
+}
+
+priv fn response_message_item(r: Reply, status: str, full: bool) -> str {
+    let content: str = if full {
+        "[{\"type\":\"output_text\",\"text\":${quote(r.text)},\"annotations\":[]}]"
+    } else {
+        "[]"
+    }
+    "{\"id\":\"msg_${r.tag}\",\"type\":\"message\",\"status\":\"$status\",\"role\":\"assistant\",\"content\":$content}"
+}
+
+priv fn response_call_item(c: Call, status: str, args: str) -> str {
+    "{\"id\":\"${c.id}\",\"type\":\"function_call\",\"status\":\"$status\",\"call_id\":\"${c.id}\",\"name\":${quote(c.name)},\"arguments\":$args}"
+}
+
+priv fn response_in_progress(r: Reply) -> str {
+    "{\"id\":\"resp_${r.tag}\",\"object\":\"response\",\"created_at\":${r.created},\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":${quote(r.model)},\"output\":[],\"usage\":null}"
+}
+
+pub fn response_begin(mut r: Reply) {
+    let resp = response_in_progress(r)
+    response_event(mut r, "response.created", ",\"response\":$resp")
+    response_event(mut r, "response.in_progress", ",\"response\":$resp")
+    let item = response_message_item(r, "in_progress", false)
+    response_event(mut r, "response.output_item.added", ",\"output_index\":0,\"item\":$item")
+    response_event(mut r, "response.content_part.added", ",\"item_id\":\"msg_${r.tag}\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}")
+}
+
+pub fn response_text(mut r: Reply, s: str) {
+    r.text.push(s.clone())
+    response_event(mut r, "response.output_text.delta", ",\"item_id\":\"msg_${r.tag}\",\"output_index\":0,\"content_index\":0,\"delta\":${quote(s)}")
+}
+
+pub fn response_call(mut r: Reply, c: Call) {
+    let idx = r.n_calls + 1
+    let added = response_call_item(c, "in_progress", "\"\"")
+    response_event(mut r, "response.output_item.added", ",\"output_index\":$idx,\"item\":$added")
+    response_event(mut r, "response.function_call_arguments.delta", ",\"item_id\":\"${c.id}\",\"output_index\":$idx,\"delta\":${quote(c.args)}")
+    response_event(mut r, "response.function_call_arguments.done", ",\"item_id\":\"${c.id}\",\"output_index\":$idx,\"arguments\":${quote(c.args)}")
+    let done = response_call_item(c, "completed", quote(c.args))
+    response_event(mut r, "response.output_item.done", ",\"output_index\":$idx,\"item\":$done")
+}
+
+pub fn response_end(mut r: Reply, why: Finish) {
+    let status: str = "completed"
+    let incomplete: str = "null"
+    match why {
+        .Stop | .StopString(_) => {}
+        .Length => {
+            status = "incomplete"
+            incomplete = "{\"reason\":\"max_output_tokens\"}"
+        }
+        .Error(message) => {
+            if r.stream {
+                let e = "{\"type\":\"error\",\"code\":\"server_error\",\"message\":${quote(message)},\"param\":null}"
+                r.out.push_str("event: error\ndata: $e\n\n")
+            } else {
+                r.out.push_str(error_json(Api.OpenAi, 500, message))
+            }
+            return
+        }
+    }
+    let usage = "{\"input_tokens\":${r.prompt_tokens},\"output_tokens\":${r.made},\"total_tokens\":${r.prompt_tokens + r.made},\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}"
+    let item = response_message_item(r, "completed", true)
+    let output: str = item.clone()
+    for c in r.calls {
+        output.push(",")
+        output.push(response_call_item(c, "completed", quote(c.args)))
+    }
+    let resp = "{\"id\":\"resp_${r.tag}\",\"object\":\"response\",\"created_at\":${r.created},\"status\":\"$status\",\"error\":null,\"incomplete_details\":$incomplete,\"model\":${quote(r.model)},\"output\":[$output],\"usage\":$usage}"
+    if r.stream {
+        response_event(mut r, "response.output_text.done", ",\"item_id\":\"msg_${r.tag}\",\"output_index\":0,\"content_index\":0,\"text\":${quote(r.text)}")
+        response_event(mut r, "response.content_part.done", ",\"item_id\":\"msg_${r.tag}\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":${quote(r.text)},\"annotations\":[]}")
+        response_event(mut r, "response.output_item.done", ",\"output_index\":0,\"item\":$item")
+        response_event(mut r, "response.completed", ",\"response\":$resp")
+        return
+    }
+    r.out.push_str(resp)
+}

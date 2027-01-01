@@ -29,10 +29,7 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     if max == 0 { max = opt_count(v, "max_tokens")? }
     let usage = false
     if field(v, "stream_options") is .Some(o) { usage = opt_bool(o, "include_usage")? }
-    let quick = h.no_think
-    if field(v, "chat_template_kwargs") is .Some(k) {
-        if field(k, "enable_thinking") is .Some(_) { quick = !opt_bool(k, "enable_thinking")? }
-    }
+    let quick = thinking_off(h, v)?
     Ask {
         prompt: build_prompt(h, msgs, tools, quick)?,
         max_tokens: max,

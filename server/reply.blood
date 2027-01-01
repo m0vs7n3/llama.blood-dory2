@@ -3,7 +3,7 @@
 namespace llama_blood_server
 
 @derive(Copy, Eq)
-pub enum Api { OpenAi, Anthropic }
+pub enum Api { OpenAi, Anthropic, Completions, Responses }
 
 /// Why a reply ended.
 pub enum Finish {
@@ -41,13 +41,15 @@ pub struct Reply {
     pub open: bool
     /// Anthropic: whether the open block is a thinking block.
     pub topen: bool
+    /// Responses: next SSE sequence number.
+    pub rseq: u64
     pub out: std.bytes.Bytes
 }
 
 pub fn Reply.new(api: Api, stream: bool, usage: bool, tag: str, model: str, created: i64, prompt_tokens: u64) -> Reply {
     Reply {
         api: api, stream: stream, usage: usage, tag: tag.clone(), model: model.clone(), created: created, prompt_tokens: prompt_tokens,
-        made: 0, text: "", thinking: "", calls: [], n_calls: 0, blocks: 0, open: false, topen: false, out: std.bytes.Bytes.new(),
+        made: 0, text: "", thinking: "", calls: [], n_calls: 0, blocks: 0, open: false, topen: false, rseq: 0, out: std.bytes.Bytes.new(),
     }
 }
 
@@ -57,6 +59,8 @@ pub fn Reply.begin(mut r: Reply) {
     match r.api {
         .OpenAi => openai_begin(mut r)
         .Anthropic => anthropic_begin(mut r)
+        .Completions => {}
+        .Responses => response_begin(mut r)
     }
 }
 
@@ -70,6 +74,8 @@ pub fn Reply.event(mut r: Reply, ev: Ev) {
             match r.api {
                 .OpenAi => openai_text(mut r, s)
                 .Anthropic => anthropic_text(mut r, s)
+                .Completions => completion_text(mut r, s)
+                .Responses => response_text(mut r, s)
             }
         }
         .Think(s) => {
@@ -78,15 +84,22 @@ pub fn Reply.event(mut r: Reply, ev: Ev) {
             match r.api {
                 .OpenAi => openai_think(mut r, s)
                 .Anthropic => anthropic_think(mut r, s)
+                .Completions => {}
+                .Responses => {}
             }
         }
         .Call { name, args } => {
-            let prefix: str = if r.api == Api.OpenAi { "call_" } else { "toolu_" }
+            let prefix: str = if r.api == Api.Anthropic { "toolu_" } else if r.api == Api.Responses { "fc_" } else { "call_" }
             let c = Call { id: "$prefix${r.tag}_${r.n_calls}", name: name.clone(), args: args.clone() }
             if r.stream {
                 match r.api {
                     .OpenAi => openai_call(mut r, c)
                     .Anthropic => anthropic_call(mut r, c)
+                    .Completions => {}
+                    .Responses => {
+                        r.calls.push(Call { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
+                        response_call(mut r, c)
+                    }
                 }
             } else {
                 r.calls.push(c)
@@ -101,6 +114,8 @@ pub fn Reply.end(mut r: Reply, why: Finish) {
     match r.api {
         .OpenAi => openai_end(mut r, why)
         .Anthropic => anthropic_end(mut r, why)
+        .Completions => completion_end(mut r, why)
+        .Responses => response_end(mut r, why)
     }
 }
 
@@ -108,7 +123,7 @@ pub fn Reply.end(mut r: Reply, why: Finish) {
 pub fn error_json(api: Api, status: u16, message: str) -> str {
     let server = status >= 500
     match api {
-        .OpenAi => {
+        .OpenAi | .Completions | .Responses => {
             let kind: str = if server { "server_error" } else { "invalid_request_error" }
             "{\"error\":{\"message\":${quote(message)},\"type\":\"$kind\",\"param\":null,\"code\":null}}"
         }
