@@ -43,7 +43,7 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
 `python3 tests/compare_dory2_parity.py kernel CPU.bin VK.bin` and
 `python3 tests/compare_dory2_parity.py kv CPU.bin VK.bin` with the documented tolerances.
 
-## 2. LOC target: only a narrow product-scope pass
+## 2. LOC target: missed after the server API extension
 
 - **Scope/definition:** git-tracked hand-written source files in `.blood`, `.c`, `.h`,
   `.cpp`, `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -53,12 +53,14 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   `.blood/`). The exact counting command is in the provenance section of
   [PONYTAIL_REPORT](archive/PONYTAIL_REPORT.md).
 - **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
-  47,560 LOC; the current tree (`e0087f3`) is **39,824 LOC** (227 files). That saves **7,736 LOC (16.27%)**,
-  which is **602 LOC below** the -15% target of 40,426 LOC.
-- **Full final tree including the mandated scanner:** `tools/bullshit_scan.py` is 593 LOC;
-  the complete source count is **40,417 LOC** (228 files). That saves **7,143 LOC (15.02%)**,
-  which is **9 LOC below** the 40,426 LOC target. It clears -15% narrowly even when the scanner
-  is counted.
+  47,560 LOC; the current tree (`831f645`) is **40,447 LOC** (229 files). That saves
+  **7,113 LOC (14.96%)**, which is **21 LOC above** the -15% target of 40,426 LOC. The
+  `/v1/completions` and `/v1/responses` extension added 623 source LOC, moving this scope
+  from a 602 LOC margin below target to 21 LOC above it.
+- **Full tree including the mandated scanner:** `tools/bullshit_scan.py` is 593 LOC;
+  the complete source count is **41,040 LOC** (230 files). That saves **6,520 LOC (13.71%)**,
+  which is **614 LOC above** the 40,426 LOC target. Neither scope meets the -15% target now;
+  the code was kept rather than trimming tests or features to hide the gap.
 ## 3. Other honest limits
 
 - **Weights/model license:** Dory2 4B GGUF weights are not bundled. Users must obtain them
@@ -77,8 +79,17 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   measured slower than the reference in the committed evidence.
 - **Server/API scope:** the server binds localhost only, has no TLS or authentication layer,
   and implements the documented OpenAI/Anthropic subset (with tool-call and streaming
-  behaviors exercised by the committed checks). Long prompts are limited by `--ctx`/`--tail`
-  and shared-prefix scheduling; load, multi-client stress, and non-local deployment are not
+  behaviors exercised by the committed checks). `/v1/completions` accepts only a string prompt
+  (array prompts return HTTP 400), tokenizes it as raw text without a chat template, and does
+  not support `echo`/`logprobs`; reasoning is not surfaced in its `text`. `/v1/responses` is a
+  stateless subset: string or message-array `input` with text-only parts, `instructions`,
+  `max_output_tokens`/`max_tokens`, `temperature`, `top_p`, `stream`, and function `tools`
+  converted to the chat prompt; stored responses/`previous_response_id`, built-in tool types,
+  vision/audio parts, and reasoning output items are not supported. Streaming `/v1/responses`
+  emits the documented text events plus function-call argument events when tools produce
+  calls; it is covered by CPU unit tests in `server/api_compat_tests.blood`, not by the
+  committed GPU server E2E record. Long prompts are limited by `--ctx`/`--tail` and
+  shared-prefix scheduling; load, multi-client stress, and non-local deployment are not
   validated by the committed server E2E record. The general server test suite covers the
   inherited LFM3 path; Dory2 has its own E2E script (`bench/verify_dory2_server.py`).
 - **GPU test execution:** weight- and GPU-dependent Dory2 checks are evidence scripts, not

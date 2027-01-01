@@ -3,9 +3,9 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `4415d66`; final source commit `e0087f3` on branch `polish/B2`
-  (shader templating in `0f99646` plus Dory2/Vulkan/server/scanner fixes; this docs
-  commit does not change source counts).
+  W0 reference commit `4415d66`; final source commit `831f645` on branch `improve/server-api`
+  (adds `/v1/completions` and `/v1/responses` routes, request parsers, reply encoders, and
+  CPU unit tests; this docs commit does not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
   `.sh` files plus `Makefile` and `CMakeLists.txt`, excluding generated,
@@ -49,24 +49,28 @@ PY
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 47,560 LOC | 39,824 LOC |
-| Hand-written LOC incl. scanner (228 files, final tree) | 47,560 LOC | 40,417 LOC (15.02% saved — 9 LOC below -15% target) |
-| Source files | 199 | 227 |
-| README lines | 220 lines | 134 lines |
-| All Markdown lines | 2,225 lines | 2,878 lines |
+| Hand-written LOC | 47,560 LOC | 40,447 LOC |
+| Hand-written LOC incl. scanner (230 files, final tree) | 47,560 LOC | 41,040 LOC (13.71% saved — 614 LOC above -15% target) |
+| Source files | 199 | 229 |
+| README lines | 220 lines | 140 lines |
+| All Markdown lines | 2,225 lines | 2,925 lines |
 | Duplicate function groups / raw repeated-body lines | 70 / 3,124 | 32 / 164 |
 | Repeated 5-line windows / upper duplicate lines | 877 / 37,260 | 202 / 4,085 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.4 percent | 4.1 percent |
 
-Saved 7,736 LOC (16.27% of baseline), 602 LOC below the target. Status:
-**PASS** under the product-source scope. Including the mandated 593-LOC audit
-scanner, the final tree is 40,417 LOC (15.02% saved), 9 LOC below the target —
-**passes -15% narrowly even when the scanner is counted**.
+Saved 7,113 LOC (14.96% of baseline), 21 LOC above the target. Status:
+**MISS** under the product-source scope (623 LOC added by the server API extension
+moved it from 602 LOC below to 21 LOC above the target). Including the mandated
+593-LOC audit scanner, the final tree is 41,040 LOC (13.71% saved), 614 LOC above
+the target — **misses -15% in both scopes**; no tests or features were trimmed to
+hide the gap.
 
-Verification evidence retained: 2/2 Dory2 chat/sampling unit tests, 22/22 LFM3/d1
-Blood unit tests, 7/7 LFM3 server tests, 56/60 oracle prompts exact, 32/32 agent parity tokens exact, 6/6
+Verification evidence retained: 2/2 Dory2 chat/sampling unit tests, 15/15 LFM3/d1
+Blood unit tests from the fast filter, 12/12 filtered server tests (including the
+new OpenAI compatibility tests), 38/38 full server tests when the test fixture model
+is present, 56/60 oracle prompts exact, 32/32 agent parity tokens exact, 6/6
 generated-code assertions, and 12/12 tokenizer cases (see `docs/VERIFICATION.md`
 and `README.md`).
 
@@ -88,7 +92,9 @@ The four files over the 1,500-line review threshold are justified in
 
 ## Accepted changes and rejected cuts
 
-- Accepted: removed the tracked upstream demo GIF and non-source upstream API
+- Accepted: added the OpenAI `/v1/completions` and `/v1/responses` compatibility
+  routes with honest subset limits and CPU tests (623 net product LOC, which misses
+  the -15% LOC target); removed the tracked upstream demo GIF and non-source upstream API
   dumps; scrubbed local paths from scripts/results; rewrote README for Dory2;
   added architecture/verification/allowlist/known-limits docs and Dory2 parity
   runner/tests; shared Python helpers (including HTTP/env/report helpers via
