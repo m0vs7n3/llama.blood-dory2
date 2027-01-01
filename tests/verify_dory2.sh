@@ -12,10 +12,13 @@
 #   m4          bench/eval_dory2_m4.py (A/B, speculative, agents benchmark)
 #   oracle      bench/record_dory2_oracle.py (records reference oracle; needs llama-server)
 #   baseline    bench/bench_baseline.py (llama.cpp baseline; needs llama-server)
-#   lfm3-smoke  tests/check_lfm3_smoke.sh (LFM3 selfcheck/CLI smoke)
-#   lfm3-bench  bench/bench_lfm3.py --help (LFM3 benchmark CLI)
-#   all         check + c-parity + tokenizer + parity + server (needs model/binary)
-# Env: DORY2_MODEL, BCPP, SERVER_BIN, LLAMA_SERVER, LLAMA_TOKENIZE.
+#   lfm3-smoke  tests/check_lfm3_smoke.sh (LFM3 selfcheck; token model check needs model+binary)
+#   lfm3-bench  bench/bench_lfm3.py --help (LFM3 benchmark CLI; no weights/GPU)
+#   all         check + c-parity + tokenizer + parity + server
+# Offline stages (no GPU/weights): check, lfm3-bench; c-parity with CPU_ONLY=1;
+# lfm3-smoke without a MODEL argument. GPU/weights needed: c-parity (default),
+# inspect, tokenizer (model+llama-tokenize), parity, server, kv, m4, oracle, baseline, all.
+# Env: DORY2_MODEL, BCPP, SERVER_BIN, LLAMA_SERVER, LLAMA_TOKENIZE, CPU_ONLY.
 # Model weights are not bundled: place the GGUF at
 #   models/Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf
 # or set DORY2_MODEL. Wrap GPU/model runs in the shared flock when other jobs run.

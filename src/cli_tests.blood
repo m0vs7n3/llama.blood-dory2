@@ -1,0 +1,65 @@
+/// CLI usage/validation unit tests. They exercise pure text and validation helpers without a GPU.
+namespace bcpp
+
+test "CLI usage names bcpp, lists every command, and has no legacy spelling" {
+    let u = top_usage("bcpp")
+    assert u.starts_with("usage: bcpp COMMAND")
+    for c in ["selfcheck", "info", "tokenize", "generate", "agents", "lfm3", "lfm3-agents", "dory2", "dory2-agents", "d1"] {
+        assert u.contains(c)
+    }
+    assert !u.contains("blood_cpp")
+    assert u.contains("--loops") && u.contains("--kv-mode") && u.contains("--kv-quant")
+    assert u.contains("--no-persist") && u.contains("--json") && u.contains("--cache-limit BYTES")
+    assert version_line("bcpp") == "bcpp 0.1.0\n"
+    assert base_name("/tmp/where/bcpp") == "bcpp"
+    assert base_name("bcpp") == "bcpp"
+}
+
+test "CLI command usage is available per command and help detection is argv aware" {
+    assert dory2_usage("bcpp").contains("usage: bcpp dory2 MODEL")
+    assert dory2_agents_usage("bcpp").contains("1..8 agents")
+    assert lfm3_usage("bcpp").contains("usage: bcpp lfm3 MODEL")
+    assert lfm3_agents_usage("bcpp").contains("1-16 suffixes")
+    assert d1_usage("bcpp").contains("--state-file")
+    assert generate_usage("bcpp").contains("--chat-template")
+    assert command_usage("dory2", "bcpp") == dory2_usage("bcpp")
+    let args: Vec<str> = ["dory2", "--help"]
+    assert wants_help(args)
+    let args2: Vec<str> = ["dory2", "help"]
+    assert wants_help(args2)
+    let args3: Vec<str> = ["dory2", "MODEL", "--prompt", "hi", "-n", "4"]
+    assert !wants_help(args3)
+    let args4: Vec<str> = ["dory2", "MODEL", "--help"]
+    assert wants_help(args4)
+}
+
+test "CLI dory2 flags validate before GPU or model work" {
+    assert dory2_options_error(true, false, 8u32, 0u32, "", "fp16", 0u32, 4u32, false, false, false, false, false, 4096u32) == ""
+    assert dory2_options_error(false, false, 8u32, 0u32, "", "fp16", 0u32, 4u32, false, false, false, false, false, 4096u32).contains("exactly one of --prompt")
+    assert dory2_options_error(true, true, 8u32, 0u32, "", "fp16", 0u32, 4u32, false, false, false, false, false, 4096u32).contains("exactly one of --prompt")
+    assert dory2_options_error(true, false, 0u32, 0u32, "", "fp16", 0u32, 4u32, false, false, false, false, false, 4096u32).contains("-n N")
+    assert dory2_options_error(true, false, 8u32, 9u32, "", "fp16", 0u32, 4u32, false, false, false, false, false, 4096u32).contains("--loops")
+    assert dory2_options_error(true, false, 8u32, 0u32, "bogus", "fp16", 0u32, 4u32, false, false, false, false, false, 4096u32).contains("--kv-mode")
+    assert dory2_options_error(true, false, 8u32, 0u32, "", "bogus", 0u32, 4u32, false, false, false, false, false, 4096u32).contains("--kv-quant")
+    assert dory2_options_error(true, false, 8u32, 0u32, "", "fp16", 0u32, 8u32, false, false, false, false, false, 4096u32).contains("--spec-gamma")
+    assert dory2_options_error(true, false, 8u32, 0u32, "", "fp16", 0u32, 4u32, true, false, false, false, false, 4096u32).contains("--spec-adaptive")
+    assert dory2_options_error(true, false, 8u32, 0u32, "", "fp16", 0u32, 4u32, false, false, false, true, false, 4096u32).contains("need --chat")
+    assert dory2_options_error(true, false, 8u32, 0u32, "last_loop", "turbo3", 0u32, 4u32, false, true, false, false, false, 4096u32) == ""
+}
+
+test "CLI dory2 model checks follow metadata max_loops and spec rules" {
+    assert dory2_model_options_error(4u32, 4u32, 4u32, 0u32, false) == ""
+    assert dory2_model_options_error(4u32, 4u32, 5u32, 0u32, false).contains("1..4")
+    assert dory2_model_options_error(4u32, 4u32, 0u32, 4u32, false).contains("must be < --loops (4)")
+    assert dory2_model_options_error(4u32, 4u32, 4u32, 1u32, true).contains("--kv-box-prune")
+    assert dory2_model_options_error(4u32, 4u32, 4u32, 1u32, false) == ""
+}
+
+test "CLI dory2-agents flags validate before GPU work" {
+    assert dory2_agents_options_error(4u32, "last-loop", 32u32, 8192u32, 512u32) == ""
+    assert dory2_agents_options_error(9u32, "", 32u32, 8192u32, 512u32).contains("--loops")
+    assert dory2_agents_options_error(0u32, "bad", 32u32, 8192u32, 512u32).contains("--kv-mode")
+    assert dory2_agents_options_error(0u32, "", 0u32, 8192u32, 512u32).contains("-n N")
+    assert dory2_agents_options_error(0u32, "", 32u32, 0u32, 512u32).contains("--ctx")
+    assert dory2_agents_options_error(0u32, "", 32u32, 8192u32, 0u32).contains("--tail")
+}

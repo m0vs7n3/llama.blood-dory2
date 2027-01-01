@@ -1502,11 +1502,11 @@ pub fn Dory2Graph.import_state(mut gr: Dory2Graph, payload: [u8]) needs { GpuSys
     gr.pos = pos
 }
 
-priv fn d2_parse_kv_quant(s: str) -> u32 fails { GpuError } {
+priv fn d2_parse_kv_quant(s: str) -> u32 fails { UsageError } {
     if s.is_empty() || s == "fp16" || s == "f16" { return DORY2_KV_FP16 }
     if s == "q8_0" || s == "q8" { return DORY2_KV_Q8 }
     if s == "turbo3" || s == "t3" { return DORY2_KV_T3 }
-    fail GpuError { message: "--kv-quant must be fp16, q8_0, or turbo3" }
+    fail UsageError { message: "--kv-quant must be fp16, q8_0, or turbo3" }
 }
 
 priv fn d2_kv_quant_name(q: u32) -> str {
@@ -1515,11 +1515,49 @@ priv fn d2_kv_quant_name(q: u32) -> str {
     "fp16"
 }
 
-priv fn d2_flag_u64(flag: str, v: str) -> u64 fails { GpuError } {
+priv fn d2_flag_u64(flag: str, v: str) -> u64 fails { UsageError } {
     std.text.parse_u64(v) catch {
-        std.Overflow { .. } => fail GpuError { message: "$flag overflow: $v" }
-        std.Malformed { .. } => fail GpuError { message: "$flag expects an integer, got $v" }
+        std.Overflow { .. } => fail UsageError { message: "$flag overflow: $v" }
+        std.Malformed { .. } => fail UsageError { message: "$flag expects an integer, got $v" }
     }
+}
+
+pub fn dory2_usage(prog: str) -> str {
+    "usage: $prog dory2 MODEL (--prompt TEXT | --file FILE) [-n N] [--loops K] [--kv-mode per-loop|last-loop] [--kv-quant fp16|q8_0|turbo3] [--kv-box-prune] [--spec-draft-loops K] [--spec-gamma 1..7] [--spec-adaptive] [--ctx N] [--cache-dir DIR] [--cache-limit BYTES] [--cache-reserve BYTES] [--dump-logits FILE] [--chat] [--system TEXT] [--no-think] [--no-persist] [--ignore-eos] [--json]\n  -n defaults to 32; --ctx defaults to 4096; --loops defaults to the model metadata (4) and is then validated against metadata max_loops (4 for Dory2 4B).\n  --kv-mode accepts per-loop/last-loop (also per_loop/last_loop aliases); --kv-quant aliases f16/q8/t3.\n  --system and --no-think need --chat. --cache-limit/--cache-reserve are bytes (defaults 4294967296/1073741824).\n  --spec-* self-speculative flags are experimental and measured slower than baseline in bench/results/dory2_m4_speculative.json.\n  --no-persist disables the recorded Vulkan command buffer for this run."
+}
+
+/// Pure flag validation run before opening the GPU or reading model weights.
+pub fn dory2_options_error(have_prompt: bool, have_file: bool, n: u32, loops: u32, kv_mode: str, kv_quant: str, spec_draft_loops: u32, spec_gamma: u32, spec_adaptive: bool, kv_box_prune: bool, chat: bool, have_system: bool, no_think: bool, ctx: u32) -> str {
+    if have_prompt == have_file { return "give exactly one of --prompt TEXT or --file FILE" }
+    if n == 0u32 { return "-n N must be 1 or more" }
+    if ctx == 0u32 { return "--ctx must be 1 or more" }
+    if loops > 8u32 { return "--loops must be 1..8 (model metadata max_loops applies)" }
+    if !(kv_mode == "" || kv_mode == "last-loop" || kv_mode == "last_loop" || kv_mode == "per-loop" || kv_mode == "per_loop") {
+        return "--kv-mode must be per-loop or last-loop"
+    }
+    if !(kv_quant == "" || kv_quant == "fp16" || kv_quant == "f16" || kv_quant == "q8_0" || kv_quant == "q8" || kv_quant == "turbo3" || kv_quant == "t3") {
+        return "--kv-quant must be fp16, q8_0, or turbo3"
+    }
+    if spec_gamma == 0u32 || spec_gamma > 7u32 { return "--spec-gamma must be 1..7" }
+    if spec_adaptive && spec_draft_loops == 0u32 { return "--spec-adaptive needs --spec-draft-loops" }
+    if (have_system || no_think) && !chat { return "--system and --no-think need --chat" }
+    ""
+}
+
+/// Model-metadata-dependent checks, also run before GPU initialization via read_head_file.
+pub fn dory2_model_options_error(default_loops: u32, max_loops: u32, loops: u32, spec_draft_loops: u32, kv_box_prune: bool) -> str {
+    let use_loops = if loops == 0u32 { default_loops } else { loops }
+    if max_loops == 0u32 { return "model metadata has max_loops 0" }
+    if use_loops == 0u32 || use_loops > max_loops {
+        return "--loops $use_loops is outside this model's supported range 1..$max_loops"
+    }
+    if spec_draft_loops > 0u32 && spec_draft_loops >= use_loops {
+        return "--spec-draft-loops must be < --loops ($use_loops)"
+    }
+    if spec_draft_loops > 0u32 && kv_box_prune {
+        return "--spec-draft-loops cannot be combined with --kv-box-prune (rejected drafts would widen box bounds)"
+    }
+    ""
 }
 
 priv fn d2_write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { GpuError } {
@@ -1537,13 +1575,13 @@ priv fn d2_write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { 
     try { f.commit()? } catch { std.sys.IoError { kind, .. } => fail GpuError { message: "cannot commit $path: $kind" } }
 }
 
-pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
-    let usage = "usage: bcpp dory2 MODEL (--prompt TEXT | --file FILE) -n N [--loops 1..4] [--kv-mode per-loop|last-loop] [--kv-quant fp16|q8_0|turbo3] [--kv-box-prune] [--spec-draft-loops N] [--spec-gamma 1..7] [--spec-adaptive] [--ctx N] [--cache-dir DIR] [--cache-limit BYTES] [--cache-reserve BYTES] [--dump-logits FILE] [--chat] [--system TEXT] [--no-think] [--ignore-eos] [--json]"
-    if args.len() < 2 { fail GpuError { message: usage } }
+pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError, UsageError } {
+    if args.len() < 2 { fail UsageError { message: dory2_usage("bcpp") } }
     let model_path = args[1].clone()
     let prompt: str = ""
     let file: str = ""
     let have_prompt = false
+    let have_file = false
     let n: u32 = 32
     let loops: u32 = 0
     let kv_mode: str = ""
@@ -1577,7 +1615,7 @@ pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails 
         else if i + 1 < args.len() {
             let v = args[i + 1].clone()
             if f == "--prompt" { prompt = v; have_prompt = true }
-            else if f == "--file" { file = v }
+            else if f == "--file" { file = v; have_file = true }
             else if f == "-n" { n = flag_u32(f, v)? }
             else if f == "--loops" { loops = flag_u32(f, v)? }
             else if f == "--kv-mode" { kv_mode = v }
@@ -1590,13 +1628,20 @@ pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails 
             else if f == "--cache-reserve" { cache_reserve = d2_flag_u64(f, v)? }
             else if f == "--dump-logits" { dump_logits = v }
             else if f == "--system" { system = v; have_system = true }
-            else { fail GpuError { message: "$usage (unknown flag $f)" } }
+            else { fail UsageError { message: "unknown flag $f\n${dory2_usage("bcpp")}" } }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else { fail UsageError { message: "flag $f needs a value\n${dory2_usage("bcpp")}" } }
         i += 1
     }
-    if spec_gamma == 0u32 || spec_gamma > 7u32 { fail GpuError { message: "--spec-gamma must be 1..7" } }
+    let opt_err = dory2_options_error(have_prompt, have_file, n, loops, kv_mode, kv_quant_s, spec_draft_loops, spec_gamma, spec_adaptive, kv_box_prune, chat, have_system, no_think, ctx)
+    if !opt_err.is_empty() { fail UsageError { message: opt_err } }
+    let head = read_head_file(model_path)?
+    let default_loops = gguf.get_u32(head, "dory2.num_loops") ?? 4u32
+    let max_loops = gguf.get_u32(head, "dory2.loop_conditioning.max_loops") ?? 8u32
+    let meta_err = dory2_model_options_error(default_loops, max_loops, loops, spec_draft_loops, kv_box_prune)
+    if !meta_err.is_empty() { fail UsageError { message: meta_err } }
     let kv_quant = d2_parse_kv_quant(kv_quant_s)?
+    let text = if have_prompt { prompt.clone() } else { read_file(file)? }
     let g = Gpu.open()?
     let m = Dory2Model.open(g, model_path)?
     let tok = Tokenizer.from_head(m.head)?
@@ -1604,15 +1649,7 @@ pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails 
     let use_loops = if loops == 0u32 { m.meta.default_loops } else { loops }
     let use_last = if kv_mode == "last-loop" || kv_mode == "last_loop" { true }
         else if kv_mode == "per-loop" || kv_mode == "per_loop" { false }
-        else if kv_mode.is_empty() { m.meta.default_last_loop }
-        else { fail GpuError { message: "--kv-mode must be per-loop or last-loop" } }
-    if spec_draft_loops > 0u32 && spec_draft_loops >= use_loops {
-        fail GpuError { message: "--spec-draft-loops must be < --loops ($use_loops)" }
-    }
-    if spec_draft_loops > 0u32 && kv_box_prune {
-        fail GpuError { message: "--spec-draft-loops cannot be combined with --kv-box-prune (rejected drafts would widen box bounds)" }
-    }
-    let text = if have_prompt { prompt.clone() } else { read_file(file)? }
+        else { m.meta.default_last_loop }
     let ids: Vec<u32> = if chat {
         let ptxt: str = ""
         if have_system { ptxt.push("<|im_start|>system\n$system<|im_end|>\n") }

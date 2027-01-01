@@ -9,9 +9,24 @@ namespace bcpp
 
 priv const D2A_MAX: u32 = 8
 
-pub fn dory2_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
-    let usage = "usage: bcpp dory2-agents MODEL --prefix FILE --suffixes FILE -n N [--loops 1..4] [--kv-mode last-loop|per-loop] [--ctx N] [--tail N] [--cache-dir DIR] [--ignore-eos] [--json]"
-    if args.len() < 2 { fail GpuError { message: usage } }
+pub fn dory2_agents_usage(prog: str) -> str {
+    "usage: $prog dory2-agents MODEL --prefix FILE --suffixes FILE -n N [--loops K] [--kv-mode last-loop|per-loop] [--ctx N] [--tail N] [--cache-dir DIR] [--ignore-eos] [--json]\n  Runs 1..8 agents per call with FP16 shared prefix KV and private FP16 tail KV per agent.\n  --ctx defaults to 8192, --tail to 512; --loops defaults to model metadata (4) and is validated against max_loops (4 for Dory2 4B).\n  --kv-mode accepts last-loop/per-loop (and last_loop/per_loop aliases); --cache-dir uses the DORY0001 SSD prefix cache."
+}
+
+/// Pure option validation before any model or GPU work.
+pub fn dory2_agents_options_error(loops: u32, kv_mode: str, n: u32, ctx: u32, tail_cap: u32) -> str {
+    if n == 0u32 { return "-n N must be 1 or more" }
+    if ctx == 0u32 { return "--ctx must be 1 or more" }
+    if tail_cap == 0u32 { return "--tail must be 1 or more" }
+    if loops > 8u32 { return "--loops must be 1..8 (model metadata max_loops applies)" }
+    if !(kv_mode == "" || kv_mode == "last-loop" || kv_mode == "last_loop" || kv_mode == "per-loop" || kv_mode == "per_loop") {
+        return "--kv-mode must be per-loop or last-loop"
+    }
+    ""
+}
+
+pub fn dory2_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError, UsageError } {
+    if args.len() < 2 { fail UsageError { message: dory2_agents_usage("bcpp") } }
     let model_path = args[1].clone()
     let prefix_file: str = ""
     let suffixes_file: str = ""
@@ -41,26 +56,34 @@ pub fn dory2_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs }
             else if f == "--ctx" { ctx = flag_u32(f, v)? }
             else if f == "--tail" { tail_cap = flag_u32(f, v)? }
             else if f == "--cache-dir" { cache_dir = v }
-            else { fail GpuError { message: "$usage (unknown flag $f)" } }
+            else { fail UsageError { message: "unknown flag $f\n${dory2_agents_usage("bcpp")}" } }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else { fail UsageError { message: dory2_agents_usage("bcpp") } }
         i += 1
     }
-    if !have_prefix || !have_suffixes || !have_n || n == 0u32 { fail GpuError { message: usage } }
+    if !have_prefix || !have_suffixes { fail UsageError { message: "--prefix and --suffixes are required\n${dory2_agents_usage("bcpp")}" } }
+    if !have_n { fail UsageError { message: "-n N is required\n${dory2_agents_usage("bcpp")}" } }
+    let opt_err = dory2_agents_options_error(loops, kv_mode, n, ctx, tail_cap)
+    if !opt_err.is_empty() { fail UsageError { message: opt_err } }
+    let head = read_head_file(model_path)?
+    let default_loops = gguf.get_u32(head, "dory2.num_loops") ?? 4u32
+    let max_loops = gguf.get_u32(head, "dory2.loop_conditioning.max_loops") ?? 8u32
+    let meta_err = dory2_model_options_error(default_loops, max_loops, loops, 0u32, false)
+    if !meta_err.is_empty() { fail UsageError { message: meta_err } }
     let prefix_text = read_file(prefix_file)?
     let stxt = read_file(suffixes_file)?
     let sv = try { std.json.Value.parse(stxt)? } catch {
-        std.json.Bad { .. } => fail GpuError { message: "suffixes file is not valid JSON" }
+        std.json.Bad { .. } => fail UsageError { message: "suffixes file is not valid JSON" }
     }
-    if !sv.is_array() { fail GpuError { message: "suffixes file must be a JSON array of strings" } }
+    if !sv.is_array() { fail UsageError { message: "suffixes file must be a JSON array of strings" } }
     let suffixes: Vec<str> = []
     for k in 0u64..sv.len() {
-        let item = try { sv.at(k)? } catch { NotFound { .. } => fail GpuError { message: "missing suffix $k" } }
-        let .Some(s) = item.as_str() else { fail GpuError { message: "suffix $k must be a string" } }
+        let item = try { sv.at(k)? } catch { NotFound { .. } => fail UsageError { message: "missing suffix $k" } }
+        let .Some(s) = item.as_str() else { fail UsageError { message: "suffix $k must be a string" } }
         suffixes.push(s)
     }
     let A = suffixes.len().to_u32()
-    if A == 0u32 || A > D2A_MAX { fail GpuError { message: "dory2-agents supports 1..8 agents, got $A" } }
+    if A == 0u32 || A > D2A_MAX { fail UsageError { message: "dory2-agents supports 1..8 agents, got $A" } }
 
     let g = Gpu.open()?
     let m = Dory2Model.open(g, model_path)?
@@ -69,8 +92,7 @@ pub fn dory2_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs }
     let use_loops = if loops == 0u32 { m.meta.default_loops } else { loops }
     let use_last = if kv_mode == "last-loop" || kv_mode == "last_loop" { true }
         else if kv_mode == "per-loop" || kv_mode == "per_loop" { false }
-        else if kv_mode.is_empty() { m.meta.default_last_loop }
-        else { fail GpuError { message: "--kv-mode must be per-loop or last-loop" } }
+        else { m.meta.default_last_loop }
 
     let prefix_ids = tok.encode(prefix_text, tok.add_bos)
     if prefix_ids.len() == 0 { fail GpuError { message: "empty prefix" } }

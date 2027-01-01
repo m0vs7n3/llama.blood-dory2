@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # LFM3 CLI smoke test. Run from the repo root:
 #   bash tests/check_lfm3_smoke.sh [MODEL]
+#   BCPP=./bcpp bash tests/check_lfm3_smoke.sh [MODEL]
 # BCPP overrides the binary (default ./bcpp). Without MODEL, only selfcheck runs.
+# MODEL is the first positional argument (GGUF path), never the binary path.
 # Checks exit codes and token counts; uses only python3 stdlib for JSON parsing.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -10,6 +12,18 @@ BCPP=${BCPP:-./bcpp}
 if [ ! -x "$BCPP" ]; then
   echo "FAIL: $BCPP not found or not executable"
   exit 1
+fi
+
+if [ $# -ge 1 ]; then
+  MODEL=$1
+  if [ ! -f "$MODEL" ]; then
+    echo "FAIL: model not found: $MODEL" >&2
+    exit 1
+  fi
+  if [ "$MODEL" = "$BCPP" ] || [ "$(head -c 4 "$MODEL" 2>/dev/null)" != "GGUF" ]; then
+    echo "FAIL: MODEL must be a GGUF file, not a binary or other file (use BCPP=... for the binary): $MODEL" >&2
+    exit 2
+  fi
 fi
 
 if ! "$BCPP" selfcheck; then
@@ -22,12 +36,6 @@ if [ $# -lt 1 ]; then
   echo "skip tokenize/lfm3 (no MODEL argument)"
   echo "LFM3 SMOKE PASS"
   exit 0
-fi
-
-MODEL=$1
-if [ ! -f "$MODEL" ]; then
-  echo "FAIL: model not found: $MODEL"
-  exit 1
 fi
 
 tmp=$(mktemp -d)

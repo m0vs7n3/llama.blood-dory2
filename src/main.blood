@@ -1,10 +1,50 @@
-/// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full; `blood_cpp info MODEL` prints the model config;
-/// `blood_cpp tokenize MODEL FILE` prints the token IDs of a text file;
-/// `blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [SAMPLING] [--ignore-eos] [--json]` streams
+/// Command line entry (`bcpp`). Run `bcpp --help` or `bcpp COMMAND --help` for usage.
+/// `bcpp selfcheck` prints Metal and shader errors in full; `bcpp info MODEL` prints the model config;
+/// `bcpp tokenize MODEL FILE` prints the token IDs of a text file;
+/// `bcpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [SAMPLING] [--ignore-eos] [--json]` streams
 /// tokens as they come, greedy unless `--chat` or a sampling flag is given;
-/// `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]` runs 1 to 16 agents on one shared prefix;
+/// `bcpp agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]` runs 1 to 16 agents on one shared prefix;
 /// `--demo` shows them live, one pane each.
 namespace bcpp
+
+/// Single version reported by `bcpp --version`, the server, and `/health`.
+pub const VERSION: str = "0.1.0"
+
+/// Invalid command-line usage: main prints `error: <message>` to stderr and exits 2.
+pub struct UsageError { pub message: str }
+
+pub fn usage_fail(message: str) -> UsageError { UsageError { message: message.clone() } }
+
+/// Last path component, used to show the invoked binary name.
+pub fn base_name(path: str) -> str {
+    let i = std.text.rfind(path, "/") ?? std.u64.MAX
+    if i == std.u64.MAX { path.clone() } else { path[i + 1..path.len()].clone() }
+}
+
+/// The invoked program name (argv[0] basename), or `bcpp` when unavailable.
+pub fn program_name() -> str needs { std.sys.Env } {
+    if std.os.argv0_bytes() is .Some(raw) {
+        let name: str = try { raw.to_str()? } catch { std.Malformed { .. } => "" }
+        if !name.is_empty() {
+            let base = base_name(name)
+            if !base.is_empty() { return base }
+        }
+    }
+    "bcpp"
+}
+
+pub fn version_line(prog: str) -> str { "$prog $VERSION\n" }
+
+/// True when a subcommand argv asks for help before it touches flags or the GPU.
+/// `args[0]` is the command; a leading `help`, `--help`, or `-h` anywhere selects help.
+pub fn wants_help(args: [str]) -> bool {
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { return true }
+        if i == 1u64 && a == "help" { return true }
+    }
+    false
+}
 
 priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     let g = Gpu.open()?
@@ -98,18 +138,18 @@ priv struct SampleFlags {
 
 priv fn SampleFlags.new() -> SampleFlags { SampleFlags { p: llama_defaults(), any: false, have_seed: false } }
 
-priv fn flag_f32(flag: str, v: str) -> f32 fails { GpuError } {
-    let x = std.num.parse_f32(v) catch { _ => fail GpuError { message: "$flag wants a number, got $v" } }
-    if !std.f32.is_finite(x) { fail GpuError { message: "$flag wants a finite number, got $v" } }
+priv fn flag_f32(flag: str, v: str) -> f32 fails { UsageError } {
+    let x = std.num.parse_f32(v) catch { _ => fail UsageError { message: "$flag wants a number, got $v" } }
+    if !std.f32.is_finite(x) { fail UsageError { message: "$flag wants a finite number, got $v" } }
     x
 }
 
-priv fn flag_u32(flag: str, v: str) -> u32 fails { GpuError } {
-    std.num.parse_u32(v) catch { _ => fail GpuError { message: "$flag wants a whole number, got $v" } }
+pub fn flag_u32(flag: str, v: str) -> u32 fails { UsageError } {
+    std.num.parse_u32(v) catch { _ => fail UsageError { message: "$flag wants a whole number, got $v" } }
 }
 
 /// Applies `flag v` when `flag` is a sampling flag, and returns whether it was one.
-priv fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { GpuError } {
+priv fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { UsageError } {
     if flag == "--temp" {
         f.p.temperature = flag_f32(flag, v)?
     } else if flag == "--top-k" {
@@ -123,7 +163,7 @@ priv fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { 
     } else if flag == "--repeat-last-n" {
         f.p.repeat_last_n = flag_u32(flag, v)?
     } else if flag == "--seed" {
-        f.p.seed = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--seed wants a whole number, got $v" } }
+        f.p.seed = std.num.parse_u64(v) catch { _ => fail UsageError { message: "--seed wants a whole number, got $v" } }
         f.have_seed = true
     } else {
         return false
@@ -135,12 +175,12 @@ priv fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { 
 /// The parameters to run with: greedy when neither `chat` nor a sampling flag asks for sampling,
 /// else llama.cpp's defaults with the flags on top. With no `--seed`, the seed is the clock,
 /// printed to stderr so a run can be repeated.
-priv fn SampleFlags.params(mut f: SampleFlags, chat: bool) -> SampleParams needs { std.sys.Stdio } fails { GpuError } {
+priv fn SampleFlags.params(mut f: SampleFlags, chat: bool) -> SampleParams needs { std.sys.Stdio } fails { UsageError } {
     let p = f.p
-    if p.temperature < 0.0f32 { fail GpuError { message: "--temp must be 0 or more, got ${p.temperature}" } }
-    if p.top_p < 0.0f32 || p.top_p > 1.0f32 { fail GpuError { message: "--top-p must be from 0 to 1, got ${p.top_p}" } }
-    if p.min_p < 0.0f32 || p.min_p > 1.0f32 { fail GpuError { message: "--min-p must be from 0 to 1, got ${p.min_p}" } }
-    if p.repeat_penalty <= 0.0f32 { fail GpuError { message: "--repeat-penalty must be more than 0, got ${p.repeat_penalty}" } }
+    if p.temperature < 0.0f32 { fail UsageError { message: "--temp must be 0 or more, got ${p.temperature}" } }
+    if p.top_p < 0.0f32 || p.top_p > 1.0f32 { fail UsageError { message: "--top-p must be from 0 to 1, got ${p.top_p}" } }
+    if p.min_p < 0.0f32 || p.min_p > 1.0f32 { fail UsageError { message: "--min-p must be from 0 to 1, got ${p.min_p}" } }
+    if p.repeat_penalty <= 0.0f32 { fail UsageError { message: "--repeat-penalty must be more than 0, got ${p.repeat_penalty}" } }
     if !f.any && !chat { return SampleParams.greedy() }
     if !f.have_seed && !p.is_plain_greedy() {
         p.seed = std.perf.now_ns()
@@ -235,10 +275,17 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
 }
 
+pub fn generate_usage(prog: str) -> str {
+    "usage: $prog generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
+}
+
+pub fn agents_usage(prog: str) -> str {
+    "usage: $prog agents MODEL --prefix FILE --suffixes FILE -n N $SAMPLE_USAGE [--ignore-eos] [--json] [--demo]\n  Runs 1 to 16 agents on one shared prefix; --demo shows them live, one pane each."
+}
+
 /// Parses `generate` flags, in any order after MODEL.
-priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
-    if args.len() < 2 { fail GpuError { message: usage } }
+priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError, UsageError } {
+    if args.len() < 2 { fail UsageError { message: generate_usage("bcpp") } }
     let ga = GenArgs {
         model: args[1].clone(), file: "", prompt: "", have_prompt: false, n: 0, ignore_eos: false, json: false,
         chat: false, system: "", have_system: false, template: "", no_think: false, sp: SampleParams.greedy(),
@@ -263,17 +310,17 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
                 ga.template = v
                 have_template = true
             } else if f == "-n" {
-                ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                ga.n = std.num.parse_u32(v) catch { _ => fail UsageError { message: "-n wants a number, got $v" } }
                 have_n = true
             } else if !sf.take(f, v)? {
-                fail GpuError { message: usage }
+                fail UsageError { message: generate_usage("bcpp") }
             }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else { fail UsageError { message: generate_usage("bcpp") } }
         i += 1
     }
-    if (ga.file == "") == !ga.have_prompt || !have_n { fail GpuError { message: usage } }
-    if (ga.have_system || have_template || ga.no_think) && !ga.chat { fail GpuError { message: "--system, --chat-template, and --no-think need --chat" } }
+    if (ga.file == "") == !ga.have_prompt || !have_n || ga.n == 0u32 { fail UsageError { message: "one of --file or --prompt and -n N (1 or more) are required\n${generate_usage("bcpp")}" } }
+    if (ga.have_system || have_template || ga.no_think) && !ga.chat { fail UsageError { message: "--system, --chat-template, and --no-think need --chat" } }
     ga.sp = sf.params(ga.chat)?
     generate(ga)?
 }
@@ -328,9 +375,8 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
 
 /// Parses `MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]`, flags in any order.
 /// Agent `a` samples with seed `seed + a`.
-priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
-    let usage = "usage: blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N $SAMPLE_USAGE [--ignore-eos] [--json] [--demo]"
-    if args.len() < 2 { fail GpuError { message: usage } }
+priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError, UsageError } {
+    if args.len() < 2 { fail UsageError { message: agents_usage("bcpp") } }
     let prefix: str = ""
     let suffixes: str = ""
     let n: u32 = 0
@@ -345,47 +391,119 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
         if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if a == "--demo" { demo = true } else if i + 1 < args.len() {
             let v = args[i + 1].clone()
             if a == "--prefix" { prefix = v } else if a == "--suffixes" { suffixes = v } else if a == "-n" {
-                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                n = std.num.parse_u32(v) catch { _ => fail UsageError { message: "-n wants a number, got $v" } }
                 have_n = true
             } else if !sf.take(a, v)? {
-                fail GpuError { message: usage }
+                fail UsageError { message: agents_usage("bcpp") }
             }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else { fail UsageError { message: agents_usage("bcpp") } }
         i += 1
     }
-    if prefix == "" || suffixes == "" || !have_n { fail GpuError { message: usage } }
-    if demo && json { fail GpuError { message: "--demo and --json cannot be used together" } }
+    if prefix == "" || suffixes == "" || !have_n || n == 0u32 { fail UsageError { message: "one of --prefix, --suffixes, and -n N (1 or more) are required\n${agents_usage("bcpp")}" } }
+    if demo && json { fail UsageError { message: "--demo and --json cannot be used together" } }
     let sp = sf.params(false)?
     agents(args[1].clone(), prefix, suffixes, n, ignore_eos, json, demo, sp)?
 }
 
+pub fn top_usage(prog: str) -> str {
+    let s: str = "usage: $prog COMMAND [ARGS]\n\nCommands:\n"
+    s.push("  selfcheck        GPU and shader check\n")
+    s.push("  info MODEL       print model configuration\n")
+    s.push("  tokenize MODEL FILE  print token IDs of a UTF-8 file as JSON\n")
+    s.push("  generate ...     generic Llama/Qwen generation\n")
+    s.push("  agents ...       shared-prefix generic agents (1..16)\n")
+    s.push("  lfm3 ...         LFM3 / LFM3-Cyber generation\n")
+    s.push("  lfm3-agents ...  shared-prefix LFM3 agents (1..16)\n")
+    s.push("  dory2 ...        Dory2 4B generation\n")
+    s.push("  dory2-agents ... shared-prefix Dory2 agents (1..8, FP16 shared KV)\n")
+    s.push("  d1 ...           d1-2B decision inference\n")
+    s.push("  help COMMAND     print command usage\n")
+    s.push("  --version        print the version\n\n")
+    s.push("Command syntax and flags:\n")
+    s.push("  $prog selfcheck\n")
+    s.push("  ${info_usage(prog)}\n")
+    s.push("  ${tokenize_usage(prog)}\n")
+    s.push("  ${generate_usage(prog)}\n")
+    s.push("  ${agents_usage(prog)}\n")
+    s.push("  ${lfm3_usage(prog)}\n")
+    s.push("  ${lfm3_agents_usage(prog)}\n")
+    s.push("  ${dory2_usage(prog)}\n")
+    s.push("  ${dory2_agents_usage(prog)}\n")
+    s.push("  ${d1_usage(prog)}\n")
+    s.push("\nRun `$prog COMMAND --help` for one command.\n")
+    s
+}
+
+pub fn info_usage(prog: str) -> str { "usage: $prog info MODEL" }
+pub fn tokenize_usage(prog: str) -> str { "usage: $prog tokenize MODEL FILE" }
+
+pub fn command_usage(cmd: str, prog: str) -> str {
+    if cmd == "selfcheck" { return "usage: $prog selfcheck\n  Checks GPU and shaders; prints shader errors in full.\n" }
+    if cmd == "info" { return "${info_usage(prog)}\n  Prints the model configuration.\n" }
+    if cmd == "tokenize" { return "${tokenize_usage(prog)}\n  Prints the token IDs of the UTF-8 file as a JSON array on one line.\n" }
+    if cmd == "generate" { return generate_usage(prog) }
+    if cmd == "agents" { return agents_usage(prog) }
+    if cmd == "lfm3" { return lfm3_usage(prog) }
+    if cmd == "lfm3-agents" { return lfm3_agents_usage(prog) }
+    if cmd == "dory2" { return dory2_usage(prog) }
+    if cmd == "dory2-agents" { return dory2_agents_usage(prog) }
+    if cmd == "d1" { return d1_usage(prog) }
+    top_usage(prog)
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
     let args = std.os.args()
-    let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    let prog = program_name()
+    let command = if args.len() > 0 { args[0].clone() } else { "" }
     provide { GpuSys } {
         try {
-            match command {
-                "selfcheck" => selfcheck()?
-                "info" => {
-                    if args.len() < 2 { fail GpuError { message: "usage: blood_cpp info MODEL" } }
-                    info(args[1].clone())?
-                }
-                "tokenize" => {
-                    if args.len() < 3 { fail GpuError { message: "usage: blood_cpp tokenize MODEL FILE" } }
-                    tokenize(args[1].clone(), args[2].clone())?
-                }
-                "generate" => generate_cmd(args)?
-                "lfm3" => lfm3_cmd(args)?
-                "dory2" => dory2_cmd(args)?
-                "dory2-agents" => dory2_agents_cmd(args)?
-                "d1" => d1_cmd(args)?
-                "lfm3-agents" => lfm3_agents_cmd(args)?
-                "agents" => return agents_cmd(args)?
-                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE | generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json] | lfm3 MODEL ... | d1 MODEL --request FILE | agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]" }
+            if command == "" || command == "help" && args.len() < 2 || command == "--help" || command == "-h" {
+                out(top_usage(prog))?
+                return 0u8
             }
-            0u8
+            if command == "--version" || command == "-V" || command == "version" {
+                out(version_line(prog))?
+                return 0u8
+            }
+            if command == "help" {
+                out(command_usage(args[1].clone(), prog))?
+                return 0u8
+            }
+            for c in ["selfcheck", "info", "tokenize", "generate", "agents", "lfm3", "lfm3-agents", "dory2", "dory2-agents", "d1"] {
+                if command == c {
+                    if wants_help(args) {
+                        out(command_usage(c, prog))?
+                        return 0u8
+                    }
+                    match command {
+                        "selfcheck" => selfcheck()?,
+                        "info" => {
+                            if args.len() < 2 { fail UsageError { message: info_usage(prog) } }
+                            info(args[1].clone())?
+                        }
+                        "tokenize" => {
+                            if args.len() < 3 { fail UsageError { message: tokenize_usage(prog) } }
+                            tokenize(args[1].clone(), args[2].clone())?
+                        }
+                        "generate" => generate_cmd(args)?
+                        "lfm3" => lfm3_cmd(args)?
+                        "dory2" => dory2_cmd(args)?
+                        "dory2-agents" => dory2_agents_cmd(args)?
+                        "d1" => d1_cmd(args)?
+                        "lfm3-agents" => lfm3_agents_cmd(args)?
+                        "agents" => return agents_cmd(args)?
+                        _ => {}
+                    }
+                    return 0u8
+                }
+            }
+            fail UsageError { message: "unknown command `$command`\n${top_usage(prog)}" }
         } catch {
+            UsageError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                2u8
+            }
             GpuError { message } => {
                 std.sys.Stdio.eprintln("error: $message")
                 1u8

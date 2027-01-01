@@ -31,9 +31,12 @@ priv fn la_parse_suffixes(file: str) -> Vec<str> needs { std.sys.Fs } fails { Gp
     out
 }
 
-pub fn lfm3_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
-    let usage = "usage: blood_cpp lfm3-agents MODEL --prefix FILE --suffixes FILE -n N [--ctx N] [--ignore-eos] [--json] [--cache-dir DIR] [--cache-limit N] [--cache-reserve N]\n  Prefills one shared LFM3 prefix once and continues 1-16 suffixes from an exact hybrid-state checkpoint."
-    if args.len() < 2 { fail GpuError { message: usage } }
+pub fn lfm3_agents_usage(prog: str) -> str {
+    "usage: $prog lfm3-agents MODEL --prefix FILE --suffixes FILE -n N [--ctx N] [--ignore-eos] [--json] [--cache-dir DIR] [--cache-limit BYTES] [--cache-reserve BYTES]\n  Prefills one shared LFM3 prefix once and continues 1-16 suffixes from an exact hybrid-state checkpoint."
+}
+
+pub fn lfm3_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError, UsageError } {
+    if args.len() < 2 { fail UsageError { message: lfm3_agents_usage("bcpp") } }
     let model_path = args[1].clone()
     let prefix_file: str = ""
     let suffixes_file: str = ""
@@ -57,24 +60,25 @@ pub fn lfm3_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } 
             if f == "--prefix" { prefix_file = v; have_prefix = true }
             else if f == "--suffixes" { suffixes_file = v; have_suffixes = true }
             else if f == "-n" {
-                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                n = std.num.parse_u32(v) catch { _ => fail UsageError { message: "-n wants a number, got $v" } }
                 have_n = true
             } else if f == "--ctx" {
-                ctx = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--ctx wants a number, got $v" } }
+                ctx = std.num.parse_u32(v) catch { _ => fail UsageError { message: "--ctx wants a number, got $v" } }
             } else if f == "--cache-dir" { cache_dir = v }
             else if f == "--cache-limit" {
-                cache_limit = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-limit wants a whole number, got $v" } }
+                cache_limit = std.num.parse_u64(v) catch { _ => fail UsageError { message: "--cache-limit wants a whole number, got $v" } }
             } else if f == "--cache-reserve" {
-                cache_reserve = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--cache-reserve wants a whole number, got $v" } }
-            } else { fail GpuError { message: usage } }
+                cache_reserve = std.num.parse_u64(v) catch { _ => fail UsageError { message: "--cache-reserve wants a whole number, got $v" } }
+            } else { fail UsageError { message: lfm3_agents_usage("bcpp") } }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else { fail UsageError { message: lfm3_agents_usage("bcpp") } }
         i += 1
     }
-    if !have_prefix || !have_suffixes || !have_n || n == 0 { fail GpuError { message: usage } }
+    if !have_prefix || !have_suffixes { fail UsageError { message: "--prefix and --suffixes are required\n${lfm3_agents_usage("bcpp")}" } }
+    if !have_n || n == 0 { fail UsageError { message: "-n N (1 or more) is required\n${lfm3_agents_usage("bcpp")}" } }
     let prefix_text = la_read_file(prefix_file)?
     let suffixes = la_parse_suffixes(suffixes_file)?
-    if suffixes.len() == 0 || suffixes.len() > 16 { fail GpuError { message: "suffixes must hold 1 to 16 strings, got ${suffixes.len()}" } }
+    if suffixes.len() == 0 || suffixes.len() > 16 { fail UsageError { message: "suffixes must hold 1 to 16 strings, got ${suffixes.len()}" } }
     let g = Gpu.open()?
     let m = Lfm3Model.open(g, model_path)?
     let tok = Tokenizer.from_head(m.head)?

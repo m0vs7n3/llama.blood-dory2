@@ -2247,10 +2247,13 @@ priv fn d1_read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
     }
 }
 
+pub fn d1_usage(prog: str) -> str {
+    "usage: $prog d1 MODEL --request FILE [--state TEXT | --state-file FILE] [--ctx N] [--set-size N] [--max-positions N]\n  Runs d1-2B decision inference in one packed forward pass per set and prints typed calibrated JSON answers.\n  Defaults: --ctx 4096, --set-size 16, --max-positions 256. --state/--state-file override request.state."
+}
+
 /// CLI: `bcpp d1 MODEL --request FILE [--ctx N] [--set-size N] [--max-positions N]`.
-pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError } {
-    let usage = "usage: blood_cpp d1 MODEL --request FILE [--state TEXT | --state-file FILE] [--ctx N] [--set-size N] [--max-positions N]\n  Runs d1-2B decision inference in one packed forward pass per set and prints typed calibrated JSON answers."
-    if args.len() < 2 { fail GpuError { message: usage } }
+pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { GpuError, UsageError } {
+    if args.len() < 2 { fail UsageError { message: d1_usage("bcpp") } }
     let model_path = args[1].clone()
     let req_file: str = ""
     let have_req = false
@@ -2270,31 +2273,31 @@ pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { G
             else if f == "--state" { state_arg = v; have_state_arg = true }
             else if f == "--state-file" { state_file = v; have_state_file = true }
             else if f == "--ctx" {
-                ctx = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--ctx wants a number, got $v" } }
+                ctx = std.num.parse_u32(v) catch { _ => fail UsageError { message: "--ctx wants a number, got $v" } }
             } else if f == "--set-size" {
-                set_size = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--set-size wants a whole number, got $v" } }
+                set_size = std.num.parse_u64(v) catch { _ => fail UsageError { message: "--set-size wants a whole number, got $v" } }
             } else if f == "--max-positions" {
-                max_positions = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--max-positions wants a whole number, got $v" } }
-            } else { fail GpuError { message: usage } }
+                max_positions = std.num.parse_u64(v) catch { _ => fail UsageError { message: "--max-positions wants a whole number, got $v" } }
+            } else { fail UsageError { message: d1_usage("bcpp") } }
             i += 1
-        } else { fail GpuError { message: usage } }
+        } else { fail UsageError { message: d1_usage("bcpp") } }
         i += 1
     }
-    if set_size == 0 || max_positions == 0 { fail GpuError { message: "set size and max positions must be positive" } }
-    if !have_req { fail GpuError { message: usage } }
+    if set_size == 0 || max_positions == 0 { fail UsageError { message: "set size and max positions must be positive" } }
+    if !have_req { fail UsageError { message: d1_usage("bcpp") } }
     let state: std.json.Value = std.json.Value.Null
     let have_state = false
     let qs_v: std.json.Value = std.json.Value.Null
     let text = d1_read_file(req_file)?
     let v = try { std.json.Value.parse(text)? } catch {
-        std.json.Bad { .. } => fail GpuError { message: "request $req_file is not valid JSON" },
+        std.json.Bad { .. } => fail UsageError { message: "request $req_file is not valid JSON" },
     }
-    if !v.is_object() { fail GpuError { message: "request must be a JSON object" } }
+    if !v.is_object() { fail UsageError { message: "request must be a JSON object" } }
     if v.get_view("state") is .Some(sv) {
         state = sv.to_owned()
         have_state = true
     }
-    let .Some(qv) = v.get_view("questions") else { fail GpuError { message: "request needs \"questions\"" } }
+    let .Some(qv) = v.get_view("questions") else { fail UsageError { message: "request needs \"questions\"" } }
     qs_v = qv.to_owned()
     if have_state_arg || have_state_file {
         if have_state_file { state_arg = d1_read_file(state_file)? }
@@ -2302,35 +2305,35 @@ pub fn d1_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails { G
         have_state = true
     }
     let questions = d1_parse_questions(qs_v)?
-    if questions.len() == 0 { fail GpuError { message: "request has no questions" } }
+    if questions.len() == 0 { fail UsageError { message: "request has no questions" } }
     for qi in 0u64..questions.len() {
         let q = questions[qi]
         if q.kind == D1Kind.Box || q.kind == D1Kind.Boxes {
-            fail GpuError { message: "question ${q.name} is a box question, which needs an image; this CLI takes no image input" }
+            fail UsageError { message: "question ${q.name} is a box question, which needs an image; this CLI takes no image input" }
         }
     }
     let params = D1Params { score_readout: "median", abstain_below: 0.0, have_abstain: false }
     if v.get_view("score_readout") is .Some(srv) {
         if !srv.is_null() {
-            let .Some(srs) = srv.as_str() else { fail GpuError { message: "\"score_readout\" must be one of: mean, median, argmax" } }
+            let .Some(srs) = srv.as_str() else { fail UsageError { message: "\"score_readout\" must be one of: mean, median, argmax" } }
             if srs != "mean" && srs != "median" && srs != "argmax" {
-                fail GpuError { message: "\"score_readout\" must be one of: mean, median, argmax" }
+                fail UsageError { message: "\"score_readout\" must be one of: mean, median, argmax" }
             }
             params.score_readout = srs
         }
     }
     if v.get_view("abstain_below") is .Some(abv) {
         if !abv.is_null() {
-            let .Some(x) = abv.as_f64() else { fail GpuError { message: "\"abstain_below\" must be a share in (0, 1]" } }
-            if !(x > 0.0 && x <= 1.0) { fail GpuError { message: "\"abstain_below\" must be a share in (0, 1]" } }
+            let .Some(x) = abv.as_f64() else { fail UsageError { message: "\"abstain_below\" must be a share in (0, 1]" } }
+            if !(x > 0.0 && x <= 1.0) { fail UsageError { message: "\"abstain_below\" must be a share in (0, 1]" } }
             params.abstain_below = x
             params.have_abstain = true
         }
     }
     if v.get_view("set_size") is .Some(ssv) {
         if !ssv.is_null() {
-            let .Some(su) = ssv.as_u64() else { fail GpuError { message: "\"set_size\" must be a whole number from 1" } }
-            if su < 1 { fail GpuError { message: "\"set_size\" must be a whole number from 1" } }
+            let .Some(su) = ssv.as_u64() else { fail UsageError { message: "\"set_size\" must be a whole number from 1" } }
+            if su < 1 { fail UsageError { message: "\"set_size\" must be a whole number from 1" } }
             set_size = su
         }
     }
