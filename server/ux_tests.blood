@@ -69,6 +69,55 @@ priv fn ux_anthropic_says(h: Host, extra: str) -> str {
     } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
 }
 
+priv fn ux_big_host() -> Host {
+    Host { tok: ux_tok(false), style: bcpp.ChatStyle.ChatMl, model: "m", architecture: "dory2".clone(), no_think: false, ctx: 1_000_000, widest: 128, backend: Backend.Dory2 }
+}
+
+priv fn ux_fill(n: u64) -> str {
+    let out: str = ""
+    while out.len() < n {
+        if n - out.len() >= 2 { out.push("a ") } else { out.push("a") }
+    }
+    out
+}
+
+priv fn ux_rep(s: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0u64..n { out.push(s) }
+    out
+}
+
+priv fn ux_list(n: u64, item: str) -> str {
+    let out: str = "["
+    for i in 0u64..n {
+        if i > 0 { out.push(",") }
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
+priv fn ux_chat_body(h: Host, body: str) -> str {
+    try {
+        let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?
+        "ok"
+    } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+}
+
+priv fn ux_responses_body(h: Host, body: str) -> str {
+    try {
+        let _a = openai_responses_ask(h, parse_body(std.bytes.of_str(body))?, 1)?
+        "ok"
+    } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+}
+
+priv fn ux_anthropic_body(h: Host, body: str) -> str {
+    try {
+        let _a = anthropic_ask(h, parse_body(std.bytes.of_str(body))?, 1, false)?
+        "ok"
+    } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+}
+
 test "LFM3 server flags parse defaults and reject bad values" {
     let f = parse_flags("llama-blood-server", ["model.gguf"])?
     assert f.port == 18091 && f.ctx == 8192 && f.tail == 1024 && f.agents == 16 && f.kv_gb == 20
@@ -267,4 +316,138 @@ test "LFM3 server completions keeps array prompt rejection and unsupported field
     assert arr.contains("400|") && arr.contains("array prompts are not supported")
     assert ux_completions_says(h, ",\"logprobs\":1").contains("400|unsupported_parameter|logprobs is not supported")
     assert ux_completions_says(h, ",\"response_format\":{\"type\":\"json_object\"}").contains("400|unsupported_parameter|response_format is not supported")
+}
+
+test "LFM3 server request limits cap stop strings and stop counts" {
+    let h = ux_host(Backend.Dory2, "dory2")
+    let ok = ux_rep("a", MAX_STOP_CHARS)
+    let over = ux_rep("a", MAX_STOP_CHARS + 1)
+    assert ux_chat_says(h, ",\"stop\":[\"$ok\"]") == "ok"
+    let r = ux_chat_says(h, ",\"stop\":[\"$over\"]")
+    assert r.contains("400||") && r.contains("at most $MAX_STOP_CHARS bytes")
+    assert ux_completions_says(h, ",\"stop\":\"$ok\"") == "ok"
+    assert ux_completions_says(h, ",\"stop\":[\"$over\"]").contains("at most $MAX_STOP_CHARS bytes")
+    assert ux_responses_says(h, ",\"stop\":[\"$ok\"]") == "ok"
+    assert ux_responses_says(h, ",\"stop\":[\"$over\"]").contains("at most $MAX_STOP_CHARS bytes")
+    assert ux_anthropic_says(h, ",\"stop_sequences\":[\"$ok\"]") == "ok"
+    assert ux_anthropic_says(h, ",\"stop_sequences\":[\"$over\"]").contains("at most $MAX_STOP_CHARS bytes")
+    let sixteen = ux_list(16, "\"x\"")
+    let seventeen = ux_list(17, "\"x\"")
+    assert ux_chat_says(h, ",\"stop\":$sixteen") == "ok"
+    assert ux_chat_says(h, ",\"stop\":$seventeen").contains("up to 16 strings")
+}
+
+test "LFM3 server request limits cap messages, input arrays, and instructions" {
+    let h = ux_big_host()
+    let msg = "{\"role\":\"user\",\"content\":\"x\"}"
+    let at = ux_list(MAX_MESSAGES, msg)
+    let over = ux_list(MAX_MESSAGES + 1, msg)
+    assert ux_chat_body(h, "{\"messages\":$at}") == "ok"
+    assert ux_chat_body(h, "{\"messages\":$over}").contains("at most $MAX_MESSAGES messages")
+    assert ux_responses_body(h, "{\"input\":$at}") == "ok"
+    assert ux_responses_body(h, "{\"input\":$over}").contains("at most $MAX_MESSAGES messages")
+    assert ux_responses_body(h, "{\"instructions\":\"s\",\"input\":$at}").contains("at most $MAX_MESSAGES messages")
+    assert ux_anthropic_body(h, "{\"max_tokens\":5,\"messages\":$at}") == "ok"
+    assert ux_anthropic_body(h, "{\"max_tokens\":5,\"messages\":$over}").contains("at most $MAX_MESSAGES messages")
+}
+
+test "LFM3 server request limits cap content parts on all routes" {
+    let h = ux_big_host()
+    let part = "{\"type\":\"text\",\"text\":\"x\"}"
+    let at = ux_list(MAX_PARTS, part)
+    let over = ux_list(MAX_PARTS + 1, part)
+    assert ux_chat_body(h, "{\"messages\":[{\"role\":\"user\",\"content\":$at}]}") == "ok"
+    assert ux_chat_body(h, "{\"messages\":[{\"role\":\"user\",\"content\":$over}]}").contains("at most $MAX_PARTS parts")
+    assert ux_responses_body(h, "{\"input\":[{\"role\":\"user\",\"content\":$at}]}") == "ok"
+    assert ux_responses_body(h, "{\"input\":[{\"role\":\"user\",\"content\":$over}]}").contains("at most $MAX_PARTS parts")
+    assert ux_anthropic_body(h, "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":$at}]}") == "ok"
+    assert ux_anthropic_body(h, "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":$over}]}").contains("at most $MAX_PARTS parts")
+}
+
+test "LFM3 server request limits cap tool counts, names, and descriptions" {
+    let h = ux_big_host()
+    let name64 = ux_rep("n", MAX_NAME_CHARS)
+    let name65 = ux_rep("n", MAX_NAME_CHARS + 1)
+    let desc_ok = ux_rep("d", MAX_DESC_CHARS)
+    let desc_bad = ux_rep("d", MAX_DESC_CHARS + 1)
+    let chat_ok = "{\"type\":\"function\",\"function\":{\"name\":\"$name64\",\"description\":\"$desc_ok\",\"parameters\":{\"type\":\"object\"}}}"
+    assert ux_chat_says(h, ",\"tools\":[$chat_ok]") == "ok"
+    let chat_name_bad = "{\"type\":\"function\",\"function\":{\"name\":\"$name65\",\"parameters\":{\"type\":\"object\"}}}"
+    assert ux_chat_says(h, ",\"tools\":[$chat_name_bad]").contains("tool name must be at most $MAX_NAME_CHARS bytes")
+    let chat_desc_bad = "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"$desc_bad\",\"parameters\":{\"type\":\"object\"}}}"
+    assert ux_chat_says(h, ",\"tools\":[$chat_desc_bad]").contains("tool description must be at most $MAX_DESC_CHARS bytes")
+    let resp_ok = "{\"type\":\"function\",\"name\":\"$name64\",\"description\":\"$desc_ok\",\"parameters\":{\"type\":\"object\"}}"
+    assert ux_responses_says(h, ",\"tools\":[$resp_ok]") == "ok"
+    let resp_name_bad = "{\"type\":\"function\",\"name\":\"$name65\",\"parameters\":{\"type\":\"object\"}}"
+    assert ux_responses_says(h, ",\"tools\":[$resp_name_bad]").contains("tool name must be at most $MAX_NAME_CHARS bytes")
+    let resp_desc_bad = "{\"type\":\"function\",\"name\":\"f\",\"description\":\"$desc_bad\",\"parameters\":{\"type\":\"object\"}}"
+    assert ux_responses_says(h, ",\"tools\":[$resp_desc_bad]").contains("tool description must be at most $MAX_DESC_CHARS bytes")
+    let anth_ok = "{\"name\":\"$name64\",\"description\":\"$desc_ok\",\"input_schema\":{\"type\":\"object\"}}"
+    assert ux_anthropic_says(h, ",\"tools\":[$anth_ok]") == "ok"
+    let anth_name_bad = "{\"name\":\"$name65\",\"input_schema\":{\"type\":\"object\"}}"
+    assert ux_anthropic_says(h, ",\"tools\":[$anth_name_bad]").contains("tool name must be at most $MAX_NAME_CHARS bytes")
+    let anth_desc_bad = "{\"name\":\"f\",\"description\":\"$desc_bad\",\"input_schema\":{\"type\":\"object\"}}"
+    assert ux_anthropic_says(h, ",\"tools\":[$anth_desc_bad]").contains("tool description must be at most $MAX_DESC_CHARS bytes")
+    let chat_tool = "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}"
+    assert ux_chat_says(h, ",\"tools\":${ux_list(MAX_TOOLS, chat_tool)}") == "ok"
+    assert ux_chat_says(h, ",\"tools\":${ux_list(MAX_TOOLS + 1, chat_tool)}").contains("at most $MAX_TOOLS tools")
+    let anth_tool = "{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}"
+    assert ux_anthropic_says(h, ",\"tools\":${ux_list(MAX_TOOLS, anth_tool)}") == "ok"
+    assert ux_anthropic_says(h, ",\"tools\":${ux_list(MAX_TOOLS + 1, anth_tool)}").contains("at most $MAX_TOOLS tools")
+    let resp_tool = "{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}"
+    assert ux_responses_says(h, ",\"tools\":${ux_list(MAX_TOOLS, resp_tool)}") == "ok"
+    assert ux_responses_says(h, ",\"tools\":${ux_list(MAX_TOOLS + 1, resp_tool)}").contains("at most $MAX_TOOLS tools")
+}
+
+test "LFM3 server request limits cap per-tool and total tool JSON size" {
+    let h = ux_big_host()
+    let base = std.json.Value.parse("{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"s\":\"\"}}}")?
+    let pad = MAX_TOOL_JSON_BYTES - json_text(base, 0).len()
+    let tool = "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"s\":\"${ux_fill(pad)}\"}}}"
+    assert json_text(std.json.Value.parse(tool)?, 0).len() == MAX_TOOL_JSON_BYTES
+    assert ux_chat_body(h, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[$tool]}") == "ok"
+    let tool_over = "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"s\":\"${ux_fill(pad + 1)}\"}}}"
+    let r = ux_chat_body(h, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[$tool_over]}")
+    assert r.contains("at most $MAX_TOOL_JSON_BYTES bytes of JSON")
+    let four = "[$tool,$tool,$tool,$tool]"
+    assert ux_chat_body(h, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":$four}") == "ok"
+    let five = "[$tool,$tool,$tool,$tool,{\"type\":\"function\",\"function\":{\"name\":\"g\",\"parameters\":{\"type\":\"object\"}}}]"
+    let tr = ux_chat_body(h, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":$five}")
+    assert tr.contains("at most $MAX_TOOLS_JSON_BYTES bytes of JSON in total")
+}
+
+test "LFM3 server request limits cap tool calls and argument JSON" {
+    let h = ux_big_host()
+    let user = "{\"role\":\"user\",\"content\":\"x\"}"
+    let call = "{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}"
+    let at = "{\"messages\":[$user,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":${ux_list(MAX_CALLS, call)}}]}"
+    assert ux_chat_body(h, at) == "ok"
+    let over = "{\"messages\":[$user,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":${ux_list(MAX_CALLS + 1, call)}}]}"
+    assert ux_chat_body(h, over).contains("tool_calls must hold at most $MAX_CALLS calls")
+    let half = ux_list(MAX_CALLS / 2, call)
+    let two = "[$user,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":$half},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":$half}]"
+    assert ux_chat_body(h, "{\"messages\":$two}") == "ok"
+    let more = ux_list(MAX_CALLS / 2 + 1, call)
+    let over_total = "[$user,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":$more},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":$half}]"
+    let ot = ux_chat_body(h, "{\"messages\":$over_total}")
+    assert ot.contains("at most $MAX_CALLS tool calls")
+    let base = std.json.Value.parse("{\"x\":\"\"}")?
+    let pad = MAX_ARGS_BYTES - json_text(base, 0).len()
+    let raw_ok = "{\\\"x\\\":\\\"${ux_fill(pad)}\\\"}"
+    let args_ok = "{\"messages\":[$user,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"$raw_ok\"}}]}]}"
+    assert ux_chat_body(h, args_ok) == "ok"
+    let raw_over = "{\\\"x\\\":\\\"${ux_fill(pad + 1)}\\\"}"
+    let args_over = "{\"messages\":[$user,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"$raw_over\"}}]}]}"
+    assert ux_chat_body(h, args_over).contains("tool call arguments must be at most $MAX_ARGS_BYTES bytes")
+    let tu = "{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{}}"
+    let anth_at = "{\"max_tokens\":5,\"messages\":[$user,{\"role\":\"assistant\",\"content\":${ux_list(MAX_CALLS, tu)}}]}"
+    assert ux_anthropic_body(h, anth_at) == "ok"
+    let anth_over = "{\"max_tokens\":5,\"messages\":[$user,{\"role\":\"assistant\",\"content\":${ux_list(MAX_CALLS + 1, tu)}}]}"
+    assert ux_anthropic_body(h, anth_over).contains("at most $MAX_CALLS tool calls")
+    let ain_ok = "{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{\"x\":\"${ux_fill(pad)}\"}}"
+    let anth_args_ok = "{\"max_tokens\":5,\"messages\":[$user,{\"role\":\"assistant\",\"content\":[$ain_ok]}]}"
+    assert ux_anthropic_body(h, anth_args_ok) == "ok"
+    let ain_over = "{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{\"x\":\"${ux_fill(pad + 1)}\"}}"
+    let anth_args_over = "{\"max_tokens\":5,\"messages\":[$user,{\"role\":\"assistant\",\"content\":[$ain_over]}]}"
+    assert ux_anthropic_body(h, anth_args_over).contains("tool call arguments must be at most $MAX_ARGS_BYTES bytes")
 }

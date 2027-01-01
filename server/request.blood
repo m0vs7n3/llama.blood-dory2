@@ -55,11 +55,53 @@ pub struct Ask {
 /// A longer run without a space costs too much time in BPE.
 priv const MAX_RUN: u64 = 65_536
 priv const MAX_STOPS: u64 = 16
+/// Structural request limits shared by every POST route. Text itself stays bounded by the
+/// 16 MiB body cap and the context check; these cap list counts and per-item metadata so the
+/// parsers and prompt builders do bounded work and memory.
+pub const MAX_MESSAGES: u64 = 2048
+pub const MAX_TOOLS: u64 = 128
+pub const MAX_PARTS: u64 = 256
+pub const MAX_CALLS: u64 = 128
+pub const MAX_STOP_CHARS: u64 = 1024
+pub const MAX_NAME_CHARS: u64 = 64
+pub const MAX_DESC_CHARS: u64 = 4096
+pub const MAX_ARGS_BYTES: u64 = 65_536
+pub const MAX_TOOL_JSON_BYTES: u64 = 65_536
+pub const MAX_TOOLS_JSON_BYTES: u64 = 262_144
 
 pub fn bad(message: str) -> Refused { Refused { status: 400, message: message.clone() } }
 
 pub fn bad_code(message: str, code: str) -> Refused {
     Refused { status: 400, message: message.clone(), code: code.clone() }
+}
+
+/// Rejects a tool name longer than the shared cap.
+pub fn check_name(name: str) fails { Refused } {
+    if name.len() > MAX_NAME_CHARS { fail bad("tool name must be at most $MAX_NAME_CHARS bytes") }
+}
+
+/// Rejects a non-string tool description or one longer than the shared cap.
+pub fn check_description(meta: std.json.Value) fails { Refused } {
+    if field(meta, "description") is .Some(d) {
+        let .Some(s) = d.as_str() else { fail bad("tool description must be a string") }
+        if s.len() > MAX_DESC_CHARS { fail bad("tool description must be at most $MAX_DESC_CHARS bytes") }
+    }
+}
+
+/// Serializes one tool call's arguments and rejects oversized JSON.
+pub fn check_args_json(v: std.json.Value) -> str fails { Refused } {
+    let s = json_text(v, 0)
+    if s.len() > MAX_ARGS_BYTES { fail bad("tool call arguments must be at most $MAX_ARGS_BYTES bytes of JSON") }
+    s
+}
+
+/// Checks one tool definition's serialized JSON size and accumulates the request total.
+pub fn check_tool_json(t: std.json.Value, indent: u64, mut total: u64) -> u64 fails { Refused } {
+    let n = json_text(t, indent).len()
+    if n > MAX_TOOL_JSON_BYTES { fail bad("each tool must be at most $MAX_TOOL_JSON_BYTES bytes of JSON") }
+    total += n
+    if total > MAX_TOOLS_JSON_BYTES { fail bad("tools must be at most $MAX_TOOLS_JSON_BYTES bytes of JSON in total") }
+    total
 }
 
 /// Reject a field the server knows but does not implement, with an explicit 400.
@@ -152,6 +194,7 @@ pub fn stop_list(v: std.json.Value, key: str) -> Vec<str> fails { Refused } {
     let out: Vec<str> = []
     let .Some(x) = field(v, key) else { return out }
     if x.as_str() is .Some(s) {
+        if s.len() > MAX_STOP_CHARS { fail bad("$key entries must be at most $MAX_STOP_CHARS bytes") }
         if !s.is_empty() { out.push(s) }
         return out
     }
@@ -159,6 +202,7 @@ pub fn stop_list(v: std.json.Value, key: str) -> Vec<str> fails { Refused } {
     for i in 0u64..x.len() {
         let .Some(e) = x.at_view(i) else { break }
         let .Some(s) = e.as_str() else { fail bad("$key must hold only strings") }
+        if s.len() > MAX_STOP_CHARS { fail bad("$key entries must be at most $MAX_STOP_CHARS bytes") }
         if !s.is_empty() { out.push(s) }
     }
     out
@@ -169,6 +213,7 @@ pub fn text_of(content: std.json.Value) -> str fails { Refused } {
     if content.is_null() { return "" }
     if content.as_str() is .Some(s) { return s }
     if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    if content.len() > MAX_PARTS { fail bad("content must hold at most $MAX_PARTS parts") }
     let out: str = ""
     for i in 0u64..content.len() {
         let .Some(p) = content.at_view(i) else { break }
@@ -223,8 +268,23 @@ priv fn longest_run(s: str) -> u64 {
 /// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects.
 pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool) -> Vec<u32> fails { Refused } {
     if msgs.len() == 0 { fail bad("messages must not be empty") }
+    if msgs.len() > MAX_MESSAGES { fail bad("messages must hold at most $MAX_MESSAGES messages") }
+    if tools.len() > MAX_TOOLS { fail bad("tools must hold at most $MAX_TOOLS tools") }
+    let total_calls: u64 = 0
+    for m in msgs {
+        total_calls += m.calls.len()
+        if total_calls > MAX_CALLS { fail bad("the request must hold at most $MAX_CALLS tool calls") }
+    }
     let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
-    let texts: Vec<str> = [json_text(t, indent) for t in tools]
+    let texts: Vec<str> = []
+    let tool_bytes: u64 = 0
+    for t in tools {
+        let s = json_text(t, indent)
+        if s.len() > MAX_TOOL_JSON_BYTES { fail bad("each tool must be at most $MAX_TOOL_JSON_BYTES bytes of JSON") }
+        tool_bytes += s.len()
+        if tool_bytes > MAX_TOOLS_JSON_BYTES { fail bad("tools must be at most $MAX_TOOLS_JSON_BYTES bytes of JSON in total") }
+        texts.push(s)
+    }
     let bytes: u64 = 0
     let run: u64 = 0
     for m in msgs {

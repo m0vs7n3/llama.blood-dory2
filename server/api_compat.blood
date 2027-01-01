@@ -37,6 +37,7 @@ priv fn responses_text_of(content: std.json.Value) -> str fails { Refused } {
     if content.is_null() { return "" }
     if content.as_str() is .Some(s) { return s }
     if !content.is_array() { fail bad("content must be a string or a list of parts") }
+    if content.len() > MAX_PARTS { fail bad("content must hold at most $MAX_PARTS parts") }
     let out: str = ""
     for i in 0u64..content.len() {
         let .Some(p) = content.at_view(i) else { break }
@@ -81,11 +82,17 @@ pub fn openai_responses_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails
     }
     if field(v, "tools") is .Some(list) {
         if !list.is_array() { fail bad("tools must be a list") }
+        if list.len() > MAX_TOOLS { fail bad("tools must hold at most $MAX_TOOLS tools") }
+        let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
+        let tool_bytes: u64 = 0
         for i in 0u64..list.len() {
             let .Some(t) = list.at_view(i) else { break }
             let name: str = ""
             if field(t, "function") is .Some(f) {
                 name = need_str(f, "name")?
+                check_name(name)?
+                check_description(f)?
+                tool_bytes = check_tool_json(t, indent, mut tool_bytes)?
                 if off { continue }
                 tools.push(t.to_owned())
             } else {
@@ -94,22 +101,31 @@ pub fn openai_responses_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails
                     if kind != "function" { fail bad("tool type $kind is not supported, only function") }
                 }
                 name = need_str(t, "name")?
+                check_name(name)?
+                check_description(t)?
+                let converted = responses_tool(t, name)
+                tool_bytes = check_tool_json(converted, indent, mut tool_bytes)?
                 if off { continue }
-                tools.push(responses_tool(t, name))
+                tools.push(converted)
             }
             names.push(name)
         }
     }
     let msgs: Vec<bcpp.ChatMsg> = []
+    let system_count: u64 = 0
     if field(v, "instructions") is .Some(ins) {
         let .Some(s) = ins.as_str() else { fail bad("instructions must be a string") }
-        if !s.is_empty() { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: s }) }
+        if !s.is_empty() {
+            msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: s })
+            system_count = 1
+        }
     }
     let .Some(input) = field(v, "input") else { fail bad("input is missing") }
     if input.as_str() is .Some(s) {
         msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.User, text: s })
     } else if input.is_array() {
         if input.len() == 0 { fail bad("input must not be empty") }
+        if input.len() + system_count > MAX_MESSAGES { fail bad("input must hold at most $MAX_MESSAGES messages") }
         for i in 0u64..input.len() {
             let .Some(item) = input.at_view(i) else { break }
             if !item.is_object() { fail bad("input must hold message objects") }
