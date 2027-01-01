@@ -1,6 +1,8 @@
 /// BLAKE3-addressed SSD checkpoint cache for Dory 2.0 hybrid state
 /// (exact FP32 GDP + conv1d states, plus FP16 / Q8_0 / turbo3 KV cache).
-/// Files live under DIR/<first two hex>/<64 hex>.kv with 0700 dirs and 0600 atomic files.
+/// Files live under DIR/<first two hex>/<64 hex>.kv with 0700 directories and 0600 atomic files.
+/// Cache directories and files must already be owner-only when reused; broader permissions,
+/// symlinks, and non-regular entries are refused. Only canonical cache names are evicted.
 ///
 ///   model_id = blake3("DORY model", blake3(model file), file_len, version)
 ///   key      = chained blake3 over model_id, (n_loops, last_loop, kv_quant), and token IDs in 256-tok blocks
@@ -13,11 +15,61 @@ pub const DORY2_KV_HEADER: u64 = 128
 pub const DORY2_KV_BLOCK: u32 = 256
 priv const DORY2_KV_MODE_DIR: u32 = 448
 priv const DORY2_KV_MODE_FILE: u32 = 384
+priv const DORY2_KV_MODE_MASK: u16 = 511u16
+priv const DORY2_CKV_T3_PIN_CAP: u64 = 196
+priv const DORY2_CKV_QUANT_FP16: u32 = 0
+priv const DORY2_CKV_QUANT_Q8: u32 = 1
+priv const DORY2_CKV_QUANT_T3: u32 = 2
+/// Finite bound for the legacy, shape-unaware loader until callers supply Dory2CacheSpec.
+pub const DORY2_KV_MAX_LEGACY_FILE: u64 = 8_589_934_592
 
 pub struct Dory2CacheLoad {
     pub hit: bool
     pub payload: Vec<u8>
     pub why: str
+}
+
+/// Geometry and configuration of the graph that produced a cached checkpoint.
+@derive(Copy)
+pub struct Dory2CacheSpec {
+    pub n_loops: u32
+    pub last_loop: bool
+    pub kv_quant: u32
+    pub kv_box_prune: bool
+    pub max_ctx: u32
+    pub kv_layers: u32
+    pub gdp_layers: u32
+    pub head_dim: u32
+    pub kv_heads: u32
+    pub ssm_d_inner: u32
+    pub ssm_d_state: u32
+    pub ssm_n_group: u32
+    pub ssm_n_householder: u32
+}
+
+/// Exact payload length `Dory2Graph.export_state` produces for `pos` tokens under `spec`.
+pub fn dory2_state_payload_len(spec: Dory2CacheSpec, pos: u32) -> u64 {
+    let p = pos.to_u64()
+    let kd = spec.ssm_n_group.to_u64() * spec.ssm_d_state.to_u64()
+    let vd = spec.ssm_d_inner.to_u64()
+    let mh = spec.ssm_n_householder.to_u64()
+    let cd = mh * vd + (mh + 1u64) * kd
+    let conv = spec.gdp_layers.to_u64() * cd * 3u64 * 4u64
+    let gdp = spec.gdp_layers.to_u64() * spec.ssm_d_state.to_u64() * vd * 4u64
+    let kvl = spec.kv_layers.to_u64()
+    let gu = spec.kv_heads.to_u64()
+    let kv: u64 = if spec.kv_quant == DORY2_CKV_QUANT_FP16 {
+        kvl * gu * p * spec.head_dim.to_u64() * 2u64 * 2u64
+    } else if spec.kv_quant == DORY2_CKV_QUANT_Q8 {
+        kvl * gu * p * 33u64 * 4u64 * 2u64
+    } else if spec.kv_quant == DORY2_CKV_QUANT_T3 {
+        let pin = DORY2_CKV_T3_PIN_CAP * 128u64 * 2u64
+        let act_blk = if spec.kv_box_prune { (p + 31u64) / 32u64 } else { 0u64 }
+        kvl * gu * (p * 17u64 * 4u64 + p * 13u64 * 4u64 + pin * 2u64 + act_blk * 256u64 * 2u64)
+    } else {
+        0u64
+    }
+    24u64 + conv + gdp + kv
 }
 
 pub fn dory2_model_id(file_digest: [u8; 32], file_len: u64) -> [u8; 32] {
@@ -68,12 +120,98 @@ pub fn dory2_prefix_key(model_id: [u8; 32], n_loops: u32, last_loop: bool, kv_qu
     prev
 }
 
-priv fn d2ckv_path(dir: str, key: [u8; 32]) -> str {
+priv fn d2ckv_hex(key: [u8; 32]) -> str {
     let full: Vec<u8> = []
     for x in key { full.push(x) }
-    let hex = std.text.to_hex(full)
-    let shard = hex[0..2].clone()
-    "$dir/$shard/$hex.kv"
+    std.text.to_hex(full)
+}
+
+priv fn d2ckv_has_parent_ref(dir: str) -> bool {
+    for part in dir.split("/") {
+        if part == ".." { return true }
+    }
+    false
+}
+
+priv fn d2ckv_is_lower_hex(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        let digit = b >= 48u8 && b <= 57u8
+        let letter = b >= 97u8 && b <= 102u8
+        if !digit && !letter { return false }
+    }
+    true
+}
+
+priv fn d2ckv_is_shard_name(s: str) -> bool {
+    s.len() == 2 && d2ckv_is_lower_hex(s)
+}
+
+priv fn d2ckv_is_cache_file(shard: str, name: str) -> bool {
+    if name.len() != 67 || !name.ends_with(".kv") { return false }
+    let stem = name[0..64]
+    if !d2ckv_is_lower_hex(stem) { return false }
+    stem[0..2] == shard
+}
+
+priv fn d2ckv_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    st
+}
+
+priv fn d2ckv_mode_is(st: std.sys.Stat, mode: u32) -> bool {
+    (st.mode & DORY2_KV_MODE_MASK) == mode.to_u16()
+}
+
+/// Empty when `dir` is an existing owner-only directory; otherwise the refusal reason.
+priv fn d2ckv_dir_reason(dir: str) -> str needs { std.sys.Fs } {
+    if d2ckv_has_parent_ref(dir) { return "cache path contains .." }
+    let .Some(ds) = d2ckv_lstat(dir) else { return "missing cache dir" }
+    if ds.kind == std.sys.FileKind.Symlink { return "cache dir is a symlink" }
+    if ds.kind != std.sys.FileKind.Dir { return "cache path is not a directory" }
+    if !d2ckv_mode_is(ds, DORY2_KV_MODE_DIR) { return "cache dir mode is not 0700" }
+    ""
+}
+
+/// Creates `dir` when missing with 0700, then verifies it is a real owner-only directory.
+priv fn d2ckv_prepare_dir(dir: str) -> str needs { std.sys.Fs } {
+    if d2ckv_has_parent_ref(dir) { return "cache path contains .." }
+    let st = d2ckv_lstat(dir)
+    if st is .None {
+        std.sys.Fs.create_dir_mode(dir, DORY2_KV_MODE_DIR) catch {
+            std.sys.IoError { kind, .. } => return "cannot make cache dir: $kind"
+        }
+    }
+    let .Some(ds) = d2ckv_lstat(dir) else { return "cannot stat cache dir" }
+    if ds.kind == std.sys.FileKind.Symlink { return "cache dir is a symlink" }
+    if ds.kind != std.sys.FileKind.Dir { return "cache path is not a directory" }
+    if !d2ckv_mode_is(ds, DORY2_KV_MODE_DIR) { return "cache dir mode is not 0700" }
+    ""
+}
+
+/// Empty when shard `dir/shard` is an existing owner-only directory; otherwise reason.
+priv fn d2ckv_shard_reason(dir: str, shard: str) -> str needs { std.sys.Fs } {
+    let sd = "$dir/$shard"
+    let .Some(ss) = d2ckv_lstat(sd) else { return "missing shard dir" }
+    if ss.kind == std.sys.FileKind.Symlink { return "shard dir is a symlink" }
+    if ss.kind != std.sys.FileKind.Dir { return "shard path is not a directory" }
+    if !d2ckv_mode_is(ss, DORY2_KV_MODE_DIR) { return "shard dir mode is not 0700" }
+    ""
+}
+
+/// Creates shard `dir/shard` when missing with 0700, then verifies owner-only permissions.
+priv fn d2ckv_prepare_shard(dir: str, shard: str) -> str needs { std.sys.Fs } {
+    let sd = "$dir/$shard"
+    let st = d2ckv_lstat(sd)
+    if st is .None {
+        std.sys.Fs.create_dir_mode(sd, DORY2_KV_MODE_DIR) catch {
+            std.sys.IoError { kind, .. } => return "cannot make shard dir: $kind"
+        }
+    }
+    let .Some(ss) = d2ckv_lstat(sd) else { return "cannot stat shard dir" }
+    if ss.kind == std.sys.FileKind.Symlink { return "shard dir is a symlink" }
+    if ss.kind != std.sys.FileKind.Dir { return "shard path is not a directory" }
+    if !d2ckv_mode_is(ss, DORY2_KV_MODE_DIR) { return "shard dir mode is not 0700" }
+    ""
 }
 
 priv fn d2ckv_head(key: [u8; 32], payload_len: u64) -> Vec<u8> {
@@ -105,38 +243,58 @@ pub fn dory2_cache_header(key: [u8; 32], payload_len: u64, payload: [u8]) -> Vec
 
 pub fn dory2_cache_save(dir: str, limit: u64, reserve: u64, key: [u8; 32], payload: [u8]) -> str needs { GpuSys, std.sys.Fs } {
     if dir.is_empty() { return "off" }
-    let path = d2ckv_path(dir, key)
-    if std.sys.Fs.exists(path) ?? false { return "had" }
     let need = DORY2_KV_HEADER + payload.len()
     if need > limit { return "noroom" }
-    let mk = try {
-        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, DORY2_KV_MODE_DIR)? }
-        ""
-    } catch { std.sys.IoError { kind, .. } => "cannot make cache dir: $kind" }
-    if !mk.is_empty() { return "failed: $mk" }
+    let dir_err = d2ckv_prepare_dir(dir)
+    if !dir_err.is_empty() { return "failed: $dir_err" }
+    let hex = d2ckv_hex(key)
+    let shard = hex[0..2].clone()
+    let sub = "$dir/$shard"
+    let path = "$sub/$hex.kv"
+    let shard_err = d2ckv_prepare_shard(dir, shard)
+    if !shard_err.is_empty() { return "failed: $shard_err" }
+    let existing = d2ckv_lstat(path)
+    if existing is .Some(es) {
+        if es.kind == std.sys.FileKind.Symlink { return "failed: cache file is a symlink" }
+        if es.kind != std.sys.FileKind.File { return "failed: cache path is not a regular file" }
+        if !d2ckv_mode_is(es, DORY2_KV_MODE_FILE) { return "failed: cache file mode is not 0600" }
+        return "had"
+    }
     let total: u64 = 0
     let paths: Vec<str> = []
     let sizes: Vec<u64> = []
     let used: Vec<i64> = []
     for sub in std.sys.Fs.list(dir) ?? [] {
-        if sub.kind != std.sys.FileKind.Dir || sub.name.len() != 2 { continue }
+        if sub.kind != std.sys.FileKind.Dir || !d2ckv_is_shard_name(sub.name) { continue }
         let sd = "$dir/${sub.name}"
+        let .Some(ss) = d2ckv_lstat(sd) else { continue }
+        if ss.kind != std.sys.FileKind.Dir || !d2ckv_mode_is(ss, DORY2_KV_MODE_DIR) { continue }
         for f in std.sys.Fs.list(sd) ?? [] {
-            if f.kind != std.sys.FileKind.File || !f.name.ends_with(".kv") { continue }
+            if f.kind != std.sys.FileKind.File || !d2ckv_is_cache_file(sub.name, f.name) { continue }
             let fp = "$sd/${f.name}"
-            let st = try { std.sys.Fs.stat(fp)? } catch { std.sys.IoError { .. } => continue }
+            let .Some(fs) = d2ckv_lstat(fp) else { continue }
+            if fs.kind != std.sys.FileKind.File || !d2ckv_mode_is(fs, DORY2_KV_MODE_FILE) { continue }
             paths.push(fp)
-            sizes.push(st.len)
-            used.push(st.modified.ns)
-            total += st.len
+            sizes.push(fs.len)
+            used.push(fs.modified.ns)
+            total += fs.len
         }
     }
     while total + need > limit && !paths.is_empty() {
         let old: u64 = 0
         for i in 1u64..paths.len() { if used[i] < used[old] { old = i } }
         let fp = paths[old].clone()
-        std.sys.Fs.remove(fp) ?? ()
-        total -= sizes[old]
+        let .Some(fs) = d2ckv_lstat(fp) else {
+            total -= sizes[old]
+            let _ = try paths.remove(old)
+            let _ = try sizes.remove(old)
+            let _ = try used.remove(old)
+            continue
+        }
+        if fs.kind == std.sys.FileKind.File && d2ckv_mode_is(fs, DORY2_KV_MODE_FILE) {
+            std.sys.Fs.remove(fp) ?? ()
+            total -= sizes[old]
+        }
         let _ = try paths.remove(old)
         let _ = try sizes.remove(old)
         let _ = try used.remove(old)
@@ -145,12 +303,6 @@ pub fn dory2_cache_save(dir: str, limit: u64, reserve: u64, key: [u8; 32], paylo
     let free = disk_free(dir) ?? 0
     if free < need || (free >= need && free - need < reserve) { return "noroom" }
     let header = dory2_cache_header(key, payload.len(), payload)
-    let sub = "$dir/${std.text.to_hex([key[0]]).clone()}"
-    let made = try {
-        if !std.sys.Fs.exists(sub)? { std.sys.Fs.create_dir_mode(sub, DORY2_KV_MODE_DIR)? }
-        ""
-    } catch { std.sys.IoError { kind, .. } => "cannot make shard dir: $kind" }
-    if !made.is_empty() { return "failed: $made" }
     let f = std.sys.AtomicFile.create(path, DORY2_KV_MODE_FILE) catch { std.sys.IoError { kind, .. } => return "failed: cannot create cache file: $kind" }
     let werr: Option<std.sys.IoError> = try {
         f.write_all(header)?
@@ -165,64 +317,140 @@ pub fn dory2_cache_save(dir: str, limit: u64, reserve: u64, key: [u8; 32], paylo
     }
     let cerr = try { f.commit()?; "" } catch { std.sys.IoError { kind, .. } => "cannot commit cache file: $kind" }
     if !cerr.is_empty() { return "failed: $cerr" }
+    let .Some(ps) = d2ckv_lstat(path) else { return "failed: cannot stat cache file" }
+    if ps.kind != std.sys.FileKind.File || !d2ckv_mode_is(ps, DORY2_KV_MODE_FILE) {
+        std.sys.Fs.remove(path) ?? ()
+        return "failed: cache file mode is not 0600"
+    }
     "saved"
 }
 
-priv fn d2ckv_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return [] }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let len = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return [] }
-    let n_bytes = len.len
-    let b = std.bytes.Bytes.with_capacity(n_bytes)
-    let got: u64 = 0
-    while got < n_bytes {
-        let n = std.sys.Fs.read_at(fd, got, n_bytes - got, mut b) catch { std.sys.IoError { .. } => return [] }
-        if n == 0 { break }
-        got += n
-    }
-    if got != n_bytes { return [] }
-    b.into_vec()
-}
-
+/// Removes the canonical cache file stored under `key`, refusing symlinks and unsafe dirs.
 pub fn dory2_cache_invalidate(dir: str, key: [u8; 32]) needs { std.sys.Fs } {
     if dir.is_empty() { return }
-    std.sys.Fs.remove(d2ckv_path(dir, key)) ?? ()
+    if !d2ckv_dir_reason(dir).is_empty() { return }
+    let hex = d2ckv_hex(key)
+    let shard = hex[0..2].clone()
+    if !d2ckv_shard_reason(dir, shard).is_empty() { return }
+    let path = "$dir/$shard/$hex.kv"
+    let .Some(fs) = d2ckv_lstat(path) else { return }
+    if fs.kind != std.sys.FileKind.File || !d2ckv_mode_is(fs, DORY2_KV_MODE_FILE) { return }
+    std.sys.Fs.remove(path) ?? ()
 }
 
-pub fn dory2_cache_load(dir: str, key: [u8; 32]) -> Dory2CacheLoad needs { std.sys.Fs } {
+priv fn d2ckv_reject(path: str, why: str) -> Dory2CacheLoad needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+    Dory2CacheLoad { hit: false, payload: [], why: why.clone() }
+}
+
+priv fn d2ckv_refuse(why: str) -> Dory2CacheLoad {
+    Dory2CacheLoad { hit: false, payload: [], why: why.clone() }
+}
+
+/// Shared load body. With `.Some(spec)` the file size, payload header, exact section lengths, and
+/// `payload.pos == expected_pos` are checked against the requested graph and prefix.
+priv fn d2ckv_load_impl(dir: str, key: [u8; 32], spec: Option<Dory2CacheSpec>, expected_pos: u32) -> Dory2CacheLoad needs { std.sys.Fs } {
     if dir.is_empty() { return Dory2CacheLoad { hit: false, payload: [], why: "off" } }
-    let path = d2ckv_path(dir, key)
-    if !(std.sys.Fs.exists(path) ?? false) { return Dory2CacheLoad { hit: false, payload: [], why: "miss" } }
-    let raw = d2ckv_read_file(path)
-    if raw.len() < DORY2_KV_HEADER {
-        std.sys.Fs.remove(path) ?? ()
-        return Dory2CacheLoad { hit: false, payload: [], why: "bad: short file" }
+    let dir_err = d2ckv_dir_reason(dir)
+    if dir_err != "missing cache dir" && !dir_err.is_empty() {
+        return d2ckv_refuse("bad: $dir_err")
     }
+    if dir_err != "" { return Dory2CacheLoad { hit: false, payload: [], why: "miss" } }
+    let expected_file_len: u64 = 0
+    if spec is .Some(sp) {
+        if sp.kv_quant > DORY2_CKV_QUANT_T3 || expected_pos > sp.max_ctx {
+            return d2ckv_refuse("bad: expected state")
+        }
+        expected_file_len = DORY2_KV_HEADER + dory2_state_payload_len(sp, expected_pos)
+    }
+    let hex = d2ckv_hex(key)
+    let shard = hex[0..2].clone()
+    let shard_err = d2ckv_shard_reason(dir, shard)
+    if shard_err == "missing shard dir" { return Dory2CacheLoad { hit: false, payload: [], why: "miss" } }
+    if !shard_err.is_empty() { return d2ckv_refuse("bad: $shard_err") }
+    let path = "$dir/$shard/$hex.kv"
+    let .Some(fs) = d2ckv_lstat(path) else { return Dory2CacheLoad { hit: false, payload: [], why: "miss" } }
+    if fs.kind == std.sys.FileKind.Symlink { return d2ckv_refuse("bad: cache file symlink") }
+    if fs.kind != std.sys.FileKind.File { return d2ckv_refuse("bad: cache file not regular") }
+    if !d2ckv_mode_is(fs, DORY2_KV_MODE_FILE) { return d2ckv_refuse("bad: cache file mode") }
+    let max_file_len: u64 = if spec is .Some(_) { expected_file_len } else { DORY2_KV_MAX_LEGACY_FILE }
+    if fs.len > max_file_len {
+        return d2ckv_reject(path, "bad: file too large")
+    }
+    if spec is .Some(_) && fs.len != expected_file_len {
+        return d2ckv_reject(path, "bad: length")
+    }
+    if fs.len < DORY2_KV_HEADER {
+        return d2ckv_reject(path, "bad: short file")
+    }
+    let raw_b = std.sys.Fs.read_regular_bounded_nofollow(path, max_file_len) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Invalid { return d2ckv_reject(path, "bad: file too large") }
+            return d2ckv_reject(path, "bad: unreadable")
+        }
+    }
+    let raw = raw_b.into_vec()
+    if spec is .Some(_) && raw.len() != expected_file_len {
+        if raw.len() > expected_file_len { return d2ckv_reject(path, "bad: file too large") }
+        return d2ckv_reject(path, "bad: length")
+    }
+    if raw.len() < DORY2_KV_HEADER { return d2ckv_reject(path, "bad: short file") }
     let magic = std.text.from_utf8_slice(raw[0..8]) catch { std.Malformed { .. } => "" }
     let version = std.bytes.load_u32_le(raw.view_of(), 8)
+    let reserved = std.bytes.load_u32_le(raw.view_of(), 12)
     let plen = std.bytes.load_u64_le(raw.view_of(), 16)
-    if magic != DORY2_KV_MAGIC || version != DORY2_KV_VERSION {
-        std.sys.Fs.remove(path) ?? ()
-        return Dory2CacheLoad { hit: false, payload: [], why: "bad: header" }
+    let bad_header = magic != DORY2_KV_MAGIC || version != DORY2_KV_VERSION || reserved != 0u32
+    if bad_header {
+        return d2ckv_reject(path, "bad: header")
     }
-    if DORY2_KV_HEADER + plen != raw.len() {
-        std.sys.Fs.remove(path) ?? ()
-        return Dory2CacheLoad { hit: false, payload: [], why: "bad: length" }
+    for i in 88u64..128u64 {
+        if raw[i] != 0u8 { return d2ckv_reject(path, "bad: header") }
+    }
+    if plen != raw.len() - DORY2_KV_HEADER {
+        return d2ckv_reject(path, "bad: length")
     }
     let same_key = true
     for i in 0u64..32u64 { if raw[24 + i] != key[i] { same_key = false } }
-    if !same_key {
-        std.sys.Fs.remove(path) ?? ()
-        return Dory2CacheLoad { hit: false, payload: [], why: "bad: key" }
+    if !same_key { return d2ckv_reject(path, "bad: key") }
+    let want = d2ckv_digest(raw[0..56], raw[DORY2_KV_HEADER..raw.len()])
+    for i in 0u64..32u64 {
+        if raw[56 + i] != want[i] { return d2ckv_reject(path, "bad: digest") }
+    }
+    let payload_len = raw.len() - DORY2_KV_HEADER
+    if payload_len < 24 {
+        return d2ckv_reject(path, "bad: payload")
+    }
+    let p0 = DORY2_KV_HEADER
+    let pos = std.bytes.load_u32_le(raw.view_of(), p0)
+    let loops = std.bytes.load_u32_le(raw.view_of(), p0 + 4u64)
+    let last_i = std.bytes.load_u32_le(raw.view_of(), p0 + 8u64)
+    let kvq = std.bytes.load_u32_le(raw.view_of(), p0 + 12u64)
+    let kvl = std.bytes.load_u32_le(raw.view_of(), p0 + 16u64)
+    let gdpl = std.bytes.load_u32_le(raw.view_of(), p0 + 20u64)
+    if spec is .Some(sp) {
+        let last_ok = last_i == if sp.last_loop { 1u32 } else { 0u32 }
+        let cfg_ok = loops == sp.n_loops && last_ok && kvq == sp.kv_quant && kvl == sp.kv_layers && gdpl == sp.gdp_layers
+        if !cfg_ok { return d2ckv_reject(path, "bad: config") }
+        if pos != expected_pos { return d2ckv_reject(path, "bad: pos") }
+        if payload_len != dory2_state_payload_len(sp, expected_pos) {
+            return d2ckv_reject(path, "bad: length")
+        }
+    } else {
+        if pos == 0u32 { return d2ckv_reject(path, "bad: pos") }
     }
     let payload: Vec<u8> = []
     for i in DORY2_KV_HEADER..raw.len() { payload.push(raw[i]) }
-    let want = d2ckv_digest(raw[0..56], payload.view_of())
-    let ok = true
-    for i in 0u64..32u64 { if raw[56 + i] != want[i] { ok = false } }
-    if !ok {
-        std.sys.Fs.remove(path) ?? ()
-        return Dory2CacheLoad { hit: false, payload: [], why: "bad: digest" }
-    }
     Dory2CacheLoad { hit: true, payload: payload, why: "hit" }
+}
+
+/// Loads and structurally verifies the checkpoint under `key`; a bad canonical file is removed.
+/// Legacy shape-unaware entry point: callers that know the graph/prefix must use
+/// `dory2_cache_load_checked` (or they cannot reject a mismatched `payload.pos`/length).
+pub fn dory2_cache_load(dir: str, key: [u8; 32]) -> Dory2CacheLoad needs { std.sys.Fs } {
+    d2ckv_load_impl(dir, key, .None, 0u32)
+}
+
+/// Loads and verifies a checkpoint against the exact graph shape and requested prefix length.
+pub fn dory2_cache_load_checked(dir: str, key: [u8; 32], spec: Dory2CacheSpec, expected_pos: u32) -> Dory2CacheLoad needs { std.sys.Fs } {
+    d2ckv_load_impl(dir, key, .Some(spec), expected_pos)
 }

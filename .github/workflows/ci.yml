@@ -65,7 +65,7 @@ jobs:
 
       - name: Blood unit tests (no weights/GPU)
         run: |
-          blood test src -k lfm3 -k d1 --release
+          blood test src -k lfm3 -k d1 -k dory2_kv --release
           blood test server -k "LFM3" --release
 
       - name: Build CLI and server

@@ -1,0 +1,302 @@
+/// Tests for the Dory2 `DORY0001` SSD checkpoint cache container and its filesystem checks.
+namespace bcpp
+
+priv fn d2k_spec() -> Dory2CacheSpec {
+    Dory2CacheSpec {
+        n_loops: 1u32, last_loop: true, kv_quant: 0u32, kv_box_prune: false, max_ctx: 64u32,
+        kv_layers: 1u32, gdp_layers: 1u32, head_dim: 2u32, kv_heads: 1u32,
+        ssm_d_inner: 1u32, ssm_d_state: 1u32, ssm_n_group: 1u32, ssm_n_householder: 1u32,
+    }
+}
+
+priv fn d2k_key(first: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    k[0] = first
+    k[31] = first
+    k
+}
+
+priv fn d2k_hex(key: [u8; 32]) -> str {
+    let full: Vec<u8> = []
+    for x in key { full.push(x) }
+    std.text.to_hex(full)
+}
+
+priv fn d2k_path(dir: str, key: [u8; 32]) -> str {
+    let hex = d2k_hex(key)
+    let shard = hex[0..2].clone()
+    "$dir/$shard/$hex.kv"
+}
+
+priv fn d2k_payload(spec: Dory2CacheSpec, pos: u32, loops: u32, last: u32, kvq: u32, kvl: u32, gdpl: u32, total: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(pos)
+    out.push_u32_le(loops)
+    out.push_u32_le(last)
+    out.push_u32_le(kvq)
+    out.push_u32_le(kvl)
+    out.push_u32_le(gdpl)
+    while out.len() < total { out.push(0u8) }
+    out
+}
+
+priv fn d2k_valid_payload(spec: Dory2CacheSpec, pos: u32) -> Vec<u8> {
+    d2k_payload(spec, pos, 1u32, 1u32, 0u32, 1u32, 1u32, dory2_state_payload_len(spec, pos))
+}
+
+priv fn d2k_raw(key: [u8; 32], payload: [u8]) -> Vec<u8> {
+    let raw = dory2_cache_header(key, payload.len(), payload)
+    for x in payload { raw.push(x) }
+    raw
+}
+
+priv fn d2k_mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode & 511u16
+}
+
+priv fn d2k_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn d2k_symlink(target: str, link: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.symlink(target, link)?
+}
+
+priv fn d2k_time(ns: i64) -> std.sys.FileTime {
+    std.sys.FileTime.At { value: std.time.Timestamp { ns: ns } }
+}
+
+pub test "dory2_kv save and checked load verify state and permissions" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        let spec = d2k_spec()
+        let key = d2k_key(1u8)
+        let payload = d2k_valid_payload(spec, 3u32)
+        assert dory2_state_payload_len(spec, 3u32) == 88u64
+        assert payload.len() == 88u64
+        let saved = dory2_cache_save(dir, 1_000_000u64, 0u64, key, payload.view_of())
+        assert saved == "saved"
+        let path = d2k_path(dir, key)
+        let shard = std.path.parent(path)?
+        assert d2k_mode(dir)? == 448u16
+        assert d2k_mode(shard)? == 448u16
+        assert d2k_mode(path)? == 384u16
+        let again = dory2_cache_save(dir, 1_000_000u64, 0u64, key, payload.view_of())
+        assert again == "had"
+        let loaded = dory2_cache_load_checked(dir, key, spec, 3u32)
+        assert loaded.hit && loaded.payload == payload
+        let miss = dory2_cache_load_checked(dir, key, spec, 2u32)
+        assert !miss.hit && miss.why == "bad: file too large"
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+pub test "dory2_kv eviction only deletes canonical cache files" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        let spec = d2k_spec()
+        let payload = d2k_valid_payload(spec, 1u32)
+        let flen = DORY2_KV_HEADER + payload.len()
+        let k0 = d2k_key(1u8)
+        let k1 = d2k_key(2u8)
+        let k2 = d2k_key(3u8)
+        let k3 = d2k_key(4u8)
+        let k9 = d2k_key(9u8)
+        let k10 = d2k_key(10u8)
+        assert dory2_cache_save(dir, 10_000_000u64, 0u64, k0, payload.view_of()) == "saved"
+        assert dory2_cache_save(dir, 10_000_000u64, 0u64, k1, payload.view_of()) == "saved"
+        assert dory2_cache_save(dir, 10_000_000u64, 0u64, k2, payload.view_of()) == "saved"
+        let p0 = d2k_path(dir, k0)
+        let p1 = d2k_path(dir, k1)
+        let p2 = d2k_path(dir, k2)
+        std.sys.Fs.set_times_nofollow(p0, d2k_time(1000), d2k_time(1000))?
+        std.sys.Fs.set_times_nofollow(p1, d2k_time(2000), d2k_time(2000))?
+        std.sys.Fs.set_times_nofollow(p2, d2k_time(3000), d2k_time(3000))?
+        // Foreign files and links inside the cache tree must never be counted or removed.
+        std.sys.Fs.create_dir_mode("$dir/db", 448u32)?
+        std.sys.Fs.write("$dir/db/settings.kv", std.bytes.of_str("keep-db"))?
+        std.sys.Fs.create_dir_mode("$dir/AB", 448u32)?
+        std.sys.Fs.write("$dir/AB/${d2k_hex(k9)}.kv", std.bytes.of_str("keep-upper"))?
+        let shard01 = std.path.parent(p0)?
+        std.sys.Fs.write("$shard01/${d2k_hex(k9)}.kv", std.bytes.of_str("keep-wrong-shard"))?
+        std.sys.Fs.write("$shard01/x.kv", std.bytes.of_str("keep-short"))?
+        std.sys.Fs.write("$shard01/${d2k_hex(k9)}.Kv", std.bytes.of_str("keep-case"))?
+        let target = tmp.join("target.txt")?
+        std.sys.Fs.write(target, std.bytes.of_str("keep-target"))?
+        let shard02 = "$dir/02"
+        let link = "$shard02/${d2k_hex(k10)}.kv"
+        d2k_symlink(target, link)?
+        std.sys.Fs.set_times_nofollow(link, d2k_time(1), d2k_time(1))?
+        let limit = 3u64 * flen
+        assert dory2_cache_save(dir, limit, 0u64, k3, payload.view_of()) == "saved"
+        assert !(std.sys.Fs.exists(p0)?)
+        assert std.sys.Fs.exists(p1)? && std.sys.Fs.exists(p2)?
+        assert std.sys.Fs.exists(d2k_path(dir, k3))?
+        assert std.sys.Fs.read_text("$dir/db/settings.kv")? == "keep-db"
+        assert std.sys.Fs.read_text("$dir/AB/${d2k_hex(k9)}.kv")? == "keep-upper"
+        assert std.sys.Fs.read_text("$shard01/${d2k_hex(k9)}.kv")? == "keep-wrong-shard"
+        assert std.sys.Fs.read_text("$shard01/x.kv")? == "keep-short"
+        assert std.sys.Fs.read_text("$shard01/${d2k_hex(k9)}.Kv")? == "keep-case"
+        assert std.sys.Fs.read_text(target)? == "keep-target"
+        assert std.sys.Fs.lstat(link)?.kind == std.sys.FileKind.Symlink
+    }
+}
+
+pub test "dory2_kv rejects symlinks and traversal in cache paths" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let spec = d2k_spec()
+        let payload = d2k_valid_payload(spec, 1u32)
+        // A symlink at the canonical cache file path must not be followed or removed.
+        let dir = tmp.join("cache")?
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let key = d2k_key(0x21u8)
+        let path = d2k_path(dir, key)
+        let shard_dir = std.path.parent(path)?
+        std.sys.Fs.create_dir_mode(shard_dir, 448u32)?
+        let target = tmp.join("target.bin")?
+        std.sys.Fs.write(target, std.bytes.of_str("keep-target"))?
+        d2k_symlink(target, path)?
+        let loaded = dory2_cache_load_checked(dir, key, spec, 1u32)
+        assert !loaded.hit && loaded.why == "bad: cache file symlink"
+        let saved = dory2_cache_save(dir, 1_000_000u64, 0u64, key, payload.view_of())
+        assert saved.starts_with("failed:")
+        dory2_cache_invalidate(dir, key)
+        assert std.sys.Fs.read_text(target)? == "keep-target"
+        assert std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Symlink
+        // A symlink shard directory must be refused.
+        let dir2 = tmp.join("cache2")?
+        std.sys.Fs.create_dir_mode(dir2, 448u32)?
+        let real_shard = tmp.join("real-shard")?
+        std.sys.Fs.create_dir_mode(real_shard, 448u32)?
+        let key2 = d2k_key(0x22u8)
+        let hex2 = d2k_hex(key2)
+        let shard2 = "$dir2/${hex2[0..2]}"
+        d2k_symlink(real_shard, shard2)?
+        let raw = d2k_raw(key2, payload.view_of())
+        std.sys.Fs.write("$real_shard/$hex2.kv", raw)?
+        d2k_chmod("$real_shard/$hex2.kv", 384u32)?
+        let loaded2 = dory2_cache_load_checked(dir2, key2, spec, 1u32)
+        assert !loaded2.hit && loaded2.why == "bad: shard dir is a symlink"
+        let saved2 = dory2_cache_save(dir2, 1_000_000u64, 0u64, key2, payload.view_of())
+        assert saved2.starts_with("failed:")
+        dory2_cache_invalidate(dir2, key2)
+        assert std.sys.Fs.exists("$real_shard/$hex2.kv")?
+        // A symlinked cache directory and `..` paths must be refused.
+        let dir3 = tmp.join("cache3-link")?
+        let real3 = tmp.join("real-cache")?
+        std.sys.Fs.create_dir_mode(real3, 448u32)?
+        d2k_symlink(real3, dir3)?
+        let key3 = d2k_key(0x23u8)
+        let loaded3 = dory2_cache_load_checked(dir3, key3, spec, 1u32)
+        assert !loaded3.hit && loaded3.why == "bad: cache dir is a symlink"
+        assert dory2_cache_save(dir3, 1_000_000u64, 0u64, key3, payload.view_of()).starts_with("failed:")
+        let trav = "$real3/../evil"
+        assert dory2_cache_save(trav, 1_000_000u64, 0u64, key3, payload.view_of()).starts_with("failed:")
+        let loaded4 = dory2_cache_load_checked(trav, key3, spec, 1u32)
+        assert !loaded4.hit && loaded4.why.contains("..")
+    }
+}
+
+pub test "dory2_kv rejects forged pos config length digest and oversized files" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        let spec = d2k_spec()
+        let want_len = dory2_state_payload_len(spec, 3u32)
+        // Valid digest, wrong payload.pos, length padded to the expected state size.
+        let pos_key = d2k_key(0x31u8)
+        let bad_pos = d2k_payload(spec, 2u32, 1u32, 1u32, 0u32, 1u32, 1u32, want_len)
+        assert dory2_cache_save(dir, 1_000_000u64, 0u64, pos_key, bad_pos.view_of()) == "saved"
+        let r_pos = dory2_cache_load_checked(dir, pos_key, spec, 3u32)
+        assert !r_pos.hit && r_pos.why == "bad: pos"
+        assert !(std.sys.Fs.exists(d2k_path(dir, pos_key))?)
+        // Valid digest, mismatched graph configuration.
+        let cfg_key = d2k_key(0x32u8)
+        let bad_cfg = d2k_payload(spec, 3u32, 2u32, 1u32, 0u32, 1u32, 1u32, want_len)
+        assert dory2_cache_save(dir, 1_000_000u64, 0u64, cfg_key, bad_cfg.view_of()) == "saved"
+        let r_cfg = dory2_cache_load_checked(dir, cfg_key, spec, 3u32)
+        assert !r_cfg.hit && r_cfg.why == "bad: config"
+        assert !(std.sys.Fs.exists(d2k_path(dir, cfg_key))?)
+        // Shorter and longer payloads than the exact state size.
+        let short_key = d2k_key(0x33u8)
+        let short = d2k_valid_payload(spec, 3u32)[0..want_len - 1u64].to_vec()
+        assert dory2_cache_save(dir, 1_000_000u64, 0u64, short_key, short.view_of()) == "saved"
+        let r_short = dory2_cache_load_checked(dir, short_key, spec, 3u32)
+        assert !r_short.hit && r_short.why == "bad: length"
+        assert !(std.sys.Fs.exists(d2k_path(dir, short_key))?)
+        let large_key = d2k_key(0x34u8)
+        let large = d2k_payload(spec, 3u32, 1u32, 1u32, 0u32, 1u32, 1u32, want_len + 4096u64)
+        assert dory2_cache_save(dir, 1_000_000u64, 0u64, large_key, large.view_of()) == "saved"
+        let r_large = dory2_cache_load_checked(dir, large_key, spec, 3u32)
+        assert !r_large.hit && r_large.why == "bad: file too large"
+        assert !(std.sys.Fs.exists(d2k_path(dir, large_key))?)
+        // Flipped payload byte with a stale digest.
+        let dig_key = d2k_key(0x35u8)
+        let good = d2k_valid_payload(spec, 3u32)
+        assert dory2_cache_save(dir, 1_000_000u64, 0u64, dig_key, good.view_of()) == "saved"
+        let dig_path = d2k_path(dir, dig_key)
+        let raw = std.sys.Fs.read(dig_path)?
+        raw[130] = raw[130] ^ 0xFFu8
+        std.sys.Fs.write(dig_path, raw)?
+        let r_dig = dory2_cache_load_checked(dir, dig_key, spec, 3u32)
+        assert !r_dig.hit && r_dig.why == "bad: digest"
+        assert !(std.sys.Fs.exists(dig_path)?)
+        // Wrong key header.
+        let key_key = d2k_key(0x36u8)
+        let other = d2k_key(0x37u8)
+        assert dory2_cache_save(dir, 1_000_000u64, 0u64, key_key, good.view_of()) == "saved"
+        let key_path = d2k_path(dir, key_key)
+        let raw2 = std.sys.Fs.read(key_path)?
+        for i in 0u64..32u64 { raw2[24 + i] = other[i] }
+        std.sys.Fs.write(key_path, raw2)?
+        let r_key = dory2_cache_load_checked(dir, key_key, spec, 3u32)
+        assert !r_key.hit && r_key.why == "bad: key"
+    }
+}
+
+pub test "dory2_kv refuses permissive directories and files" {
+    provide { GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dory2kv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let spec = d2k_spec()
+        let key = d2k_key(0x41u8)
+        let payload = d2k_valid_payload(spec, 1u32)
+        let dir = tmp.join("cache")?
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        d2k_chmod(dir, 493u32)?
+        let saved = dory2_cache_save(dir, 1_000_000u64, 0u64, key, payload.view_of())
+        assert saved.starts_with("failed:")
+        let loaded = dory2_cache_load_checked(dir, key, spec, 1u32)
+        assert !loaded.hit && loaded.why == "bad: cache dir mode is not 0700"
+        assert !(std.sys.Fs.exists(d2k_path(dir, key))?)
+        d2k_chmod(dir, 448u32)?
+        let path = d2k_path(dir, key)
+        let shard = std.path.parent(path)?
+        std.sys.Fs.create_dir_mode(shard, 448u32)?
+        d2k_chmod(shard, 493u32)?
+        let saved2 = dory2_cache_save(dir, 1_000_000u64, 0u64, key, payload.view_of())
+        assert saved2.starts_with("failed:")
+        let loaded2 = dory2_cache_load_checked(dir, key, spec, 1u32)
+        assert !loaded2.hit && loaded2.why == "bad: shard dir mode is not 0700"
+        d2k_chmod(shard, 448u32)?
+        let raw = d2k_raw(key, payload.view_of())
+        std.sys.Fs.write(path, raw)?
+        d2k_chmod(path, 420u32)?
+        let loaded3 = dory2_cache_load_checked(dir, key, spec, 1u32)
+        assert !loaded3.hit && loaded3.why == "bad: cache file mode"
+        let saved3 = dory2_cache_save(dir, 1_000_000u64, 0u64, key, payload.view_of())
+        assert saved3.starts_with("failed:")
+        d2k_chmod(path, 384u32)?
+        let ok = dory2_cache_load_checked(dir, key, spec, 1u32)
+        assert ok.hit && ok.payload == payload
+    }
+}

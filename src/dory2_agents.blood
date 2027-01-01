@@ -100,7 +100,8 @@ pub fn dory2_agents_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs }
     let t0 = std.perf.now_ns()
     if !cache_dir.is_empty() {
         let key = dory2_prefix_key(model_id, use_loops, use_last, DORY2_KV_FP16, prefix_ids)
-        let loaded = dory2_cache_load(cache_dir, key)
+        let spec = gr.cache_spec()
+        let loaded = dory2_cache_load_checked(cache_dir, key, spec, P)
         if loaded.hit {
             let imp_err = try { gr.import_state(loaded.payload.view_of())?; "" } catch { GpuError { message } => message }
             if imp_err.is_empty() {
