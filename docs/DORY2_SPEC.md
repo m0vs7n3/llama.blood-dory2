@@ -301,3 +301,4 @@ Full dump: [`docs/upstream/gguf_inventory.txt`](upstream/gguf_inventory.txt) (`G
 
 - **No `Q5_K`, `Q4_0`, `Q4_1`, `IQ*`, `F16`, or `BF16` tensors** appear in this `Q4_K_M` file.
 - Notice `dory2.recurrent_kv_cache_mode` defaults to `"per_loop"` in the GGUF metadata; override via `--override-kv dory2.recurrent_kv_cache_mode=str:last_loop` and `--override-kv dory2.num_loops=int:K`.
+- In `bcpp dory2`, `bcpp dory2-agents`, and `llama-blood-server`, `--loops`/`--kv-mode` default to the GGUF values; CLI/server validate `--loops` against `dory2.loop_conditioning.max_loops` (`1..4` for this model) and reject out-of-range values before GPU work.

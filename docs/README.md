@@ -3,6 +3,7 @@
 Core documentation for `llama.blood-dory2`:
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — code map, data flow, backend bridges, and large-file rationale.
+- [`API.md`](API.md) — exact HTTP API subset: routes, accepted/rejected fields, sampling defaults, error codes, health schema, and flags by architecture.
 - [`DORY2_SPEC.md`](DORY2_SPEC.md) — NVIDIA Nemotron-Labs Dory 2.0 4B architecture, tensor layout, and equations.
 - [`KNOWN_LIMITS.md`](KNOWN_LIMITS.md) — honest gap report: oracle parity misses, LOC accounting, and backend/API limits.
 - [`VERIFICATION.md`](VERIFICATION.md) — verification run log and reproduction commands.

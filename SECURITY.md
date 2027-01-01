@@ -47,7 +47,7 @@ Usually out of scope:
 
 ## Security model (defaults)
 
-- `llama-blood-server` listens on `127.0.0.1` only (default port 8080).
+- `llama-blood-server` listens on `127.0.0.1` only (default port 18091; `8080` is reserved for the local static server).
 - `Host` must be `127.0.0.1:<port>` or `localhost:<port>`; other `Host` headers
   and non-allowed `Origin` headers are rejected (403). `--allow-origin` adds an
   explicit browser origin.
