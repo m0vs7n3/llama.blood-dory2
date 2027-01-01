@@ -2,18 +2,49 @@
 # Downloads the PR 3A models into models/ and checks their SHA-256. Files already there are kept.
 # Run from the repo root: bash tests/fetch_models_v2.sh   (about 8.5 GB)
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")/.."
+
+TMP=""
+cleanup() {
+  if [ -n "${TMP:-}" ]; then rm -f -- "$TMP" || true; fi
+}
+trap cleanup EXIT HUP INT TERM
+
+if [ -L models ] || { [ -e models ] && [ ! -d models ]; }; then
+  echo "refusing non-directory or symlink models path" >&2
+  exit 1
+fi
 mkdir -p models
 
 get() { # get FILE SHA256 HF_REPO HF_FILE
-  local f="models/$1" sum="$2" url="https://huggingface.co/$3/resolve/main/$4"
-  if [ ! -s "$f" ]; then
-    curl -fL --retry 5 --no-progress-meter -C - -o "$f.part" "$url"
-    echo "$sum  $f.part" | shasum -a 256 -c - || { echo "wrong checksum: $f.part"; exit 1; }
-    mv "$f.part" "$f"
-  else
-    echo "$sum  $f" | shasum -a 256 -c - || { echo "wrong checksum: $f"; exit 1; }
+  local f="models/$1" sum="$2" url="https://huggingface.co/$3/resolve/main/$4" tmp
+  if [ -L "$f" ]; then
+    echo "refusing symlink: $f" >&2
+    exit 1
   fi
+  if [ -e "$f" ] && [ ! -f "$f" ]; then
+    echo "refusing non-regular file: $f" >&2
+    exit 1
+  fi
+  if [ -s "$f" ]; then
+    echo "$sum  $f" | shasum -a 256 -c - || { echo "wrong checksum: $f"; exit 1; }
+    return
+  fi
+  tmp=$(mktemp "models/.${1}.part.XXXXXX") || { echo "cannot create temp file for $f" >&2; exit 1; }
+  TMP="$tmp"
+  curl -fL --retry 5 --no-progress-meter -C - -o "$tmp" "$url"
+  if [ -L "$tmp" ] || [ ! -f "$tmp" ]; then
+    echo "refusing non-regular temp file: $tmp" >&2
+    exit 1
+  fi
+  echo "$sum  $tmp" | shasum -a 256 -c - || { echo "wrong checksum: $tmp"; exit 1; }
+  if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+    echo "refusing unsafe destination: $f" >&2
+    exit 1
+  fi
+  mv -f -- "$tmp" "$f"
+  TMP=""
 }
 get qwen3-0.6b-q4_k_m.gguf ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a unsloth/Qwen3-0.6B-GGUF Qwen3-0.6B-Q4_K_M.gguf
 get qwen3-0.6b-q8_0.gguf 9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031 Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf
