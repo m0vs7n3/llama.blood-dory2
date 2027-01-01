@@ -1,11 +1,18 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 answers without thinking first\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first"
+/// Default port on 127.0.0.1. Avoids the reserved local static-server port 8080.
+pub const DEFAULT_PORT: u16 = 18091
+
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
-priv struct Flags {
+pub fn server_usage(prog: str) -> str {
+    let s: str = "usage: $prog MODEL [OPTIONS]\nOpenAI-compatible and Anthropic-compatible HTTP server on 127.0.0.1 (no TLS or auth).\n\nCommon options:\n  --port N              port on 127.0.0.1 (default 18091; 0 picks a free port)\n  --ctx N               maximum prompt context tokens (default 8192; capped by model metadata)\n  --no-think            disable thinking for chat requests where the template supports it\n  --allow-origin URL    allow browser clients from URL (repeatable; default: no Origin allowed)\n\nGeneric Llama/Qwen models (architecture other than lfm3/dory2):\n  --tail N              private tail KV tokens per request (default 1024)\n  --agents N            concurrent requests, 1..16 (default 16)\n  --chat-template NAME  chat template override (llama3|chatml|gemma)\n  --kv-cache-dir DIR    SSD prompt cache directory (mode 0700)\n  --kv-cache-size GB    SSD cache limit in GB (10^9 bytes, default 20)\n\nLFM3 models:\n  Single-request backend. --tail, --agents, --chat-template, --kv-cache-dir,\n  --kv-cache-size, and every Dory2 option below are rejected if passed.\n\nDory2 models (Nemotron-Labs-Dory-2.0-4B):\n  --loops K             elastic loops 1..max_loops from model metadata (1..4 for Dory2 4B; default metadata num_loops=4)\n  --kv-mode MODE        per-loop or last-loop (aliases per_loop/last_loop; default model metadata)\n  --kv-quant Q          fp16 (default), q8_0, or turbo3 (aliases f16/q8/t3)\n  --kv-box-prune        enable Turbo3 activation box pruning\n  --kv-cache-dir DIR    DORY0001 BLAKE3 SSD prefix cache directory (mode 0700)\n  --kv-cache-size GB    SSD cache limit in GB (10^9 bytes, default 20)\n  --tail, --agents, and --chat-template are rejected for dory2 models.\n\nEnvironment:\n  LLAMA_BLOOD_KV_RESERVE_GB  free-disk reserve in GB for the SSD cache (default 10 generic/LFM3, 1 Dory2)\n"
+    s
+}
+
+pub struct Flags {
     model: str
     port: u16
     ctx: u32
@@ -20,17 +27,31 @@ priv struct Flags {
     kv_mode: str
     kv_quant: str
     kv_box_prune: bool
+    has_tail: bool
+    has_agents: bool
+    has_template: bool
+    has_kv_dir: bool
+    has_kv_gb: bool
+    has_loops: bool
+    has_kv_mode: bool
+    has_kv_quant: bool
 }
 
-priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError } {
-    let n = std.num.parse_u32(v) catch { _ => fail bcpp.GpuError { message: "$flag wants a whole number, got $v" } }
-    if n < lo || n > hi { fail bcpp.GpuError { message: "$flag must be from $lo to $hi, got $n" } }
+priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.UsageError } {
+    let n = std.num.parse_u32(v) catch { _ => fail bcpp.UsageError { message: "$flag wants a whole number, got $v" } }
+    if n < lo || n > hi { fail bcpp.UsageError { message: "$flag must be from $lo to $hi, got $n" } }
     n
 }
 
-priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
-    if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20, loops: 0, kv_mode: "", kv_quant: "fp16", kv_box_prune: false }
+pub fn parse_flags(prog: str, args: [str]) -> Flags fails { bcpp.UsageError } {
+    if args.len() == 0 { fail bcpp.UsageError { message: "MODEL is required\n${server_usage(prog)}" } }
+    if args[0].starts_with("-") { fail bcpp.UsageError { message: "unknown option ${args[0]}\n${server_usage(prog)}" } }
+    let f = Flags {
+        model: args[0].clone(), port: DEFAULT_PORT, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false,
+        origins: [], kv_dir: "", kv_gb: 20, loops: 0, kv_mode: "", kv_quant: "", kv_box_prune: false,
+        has_tail: false, has_agents: false, has_template: false, has_kv_dir: false, has_kv_gb: false,
+        has_loops: false, has_kv_mode: false, has_kv_quant: false,
+    }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
@@ -43,25 +64,60 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             f.kv_box_prune = true
             continue
         }
-        if i >= args.len() { fail bcpp.GpuError { message: USAGE } }
+        let known = a == "--port" || a == "--ctx" || a == "--tail" || a == "--agents" || a == "--chat-template"
+            || a == "--allow-origin" || a == "--kv-cache-dir" || a == "--kv-cache-size" || a == "--loops"
+            || a == "--kv-mode" || a == "--kv-quant"
+        if !known { fail bcpp.UsageError { message: "unknown option $a\n${server_usage(prog)}" } }
+        if i >= args.len() { fail bcpp.UsageError { message: "$a needs a value\n${server_usage(prog)}" } }
         let v = args[i].clone()
         i += 1
-        match a {
-            "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
-            "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
-            "--tail" => f.tail = number(a, v, 64, 1_048_576)?
-            "--agents" => f.agents = number(a, v, 1, 16)?
-            "--chat-template" => f.template = v
-            "--allow-origin" => f.origins.push(v)
-            "--kv-cache-dir" => f.kv_dir = v
-            "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
-            "--loops" => f.loops = number(a, v, 1, 8)?
-            "--kv-mode" => f.kv_mode = v
-            "--kv-quant" => f.kv_quant = v
-            _ => fail bcpp.GpuError { message: USAGE }
-        }
+        if a == "--port" { f.port = number(a, v, 0, 65535)?.to_u16() }
+        else if a == "--ctx" { f.ctx = number(a, v, 16, 1_048_576)? }
+        else if a == "--tail" { f.tail = number(a, v, 64, 1_048_576)?; f.has_tail = true }
+        else if a == "--agents" { f.agents = number(a, v, 1, 16)?; f.has_agents = true }
+        else if a == "--chat-template" { f.template = v; f.has_template = true }
+        else if a == "--allow-origin" { f.origins.push(v) }
+        else if a == "--kv-cache-dir" { f.kv_dir = v; f.has_kv_dir = true }
+        else if a == "--kv-cache-size" { f.kv_gb = number(a, v, 1, 1_000_000)?; f.has_kv_gb = true }
+        else if a == "--loops" { f.loops = number(a, v, 1, 8)?; f.has_loops = true }
+        else if a == "--kv-mode" { f.kv_mode = v; f.has_kv_mode = true }
+        else if a == "--kv-quant" { f.kv_quant = v; f.has_kv_quant = true }
     }
     f
+}
+
+/// Refuse flags that the selected architecture would silently ignore.
+pub fn arch_flag_error(arch: str, f: Flags) -> str {
+    let dory = arch == "dory2"
+    let lfm = arch == "lfm3"
+    if lfm {
+        if f.has_tail { return "--tail is not supported for lfm3 models" }
+        if f.has_agents { return "--agents is not supported for lfm3 models (one request at a time)" }
+        if f.has_template { return "--chat-template is not supported for lfm3 models" }
+        if f.has_kv_dir { return "--kv-cache-dir is not supported for lfm3 models" }
+        if f.has_kv_gb { return "--kv-cache-size is not supported for lfm3 models" }
+    } else if dory {
+        if f.has_tail { return "--tail is not supported for dory2 models" }
+        if f.has_agents { return "--agents is not supported for dory2 models (requests run one at a time)" }
+        if f.has_template { return "--chat-template is not supported for dory2 models (ChatML template is fixed)" }
+    }
+    if !dory {
+        if f.has_loops { return "--loops is only valid for dory2 models" }
+        if f.has_kv_mode { return "--kv-mode is only valid for dory2 models" }
+        if f.has_kv_quant { return "--kv-quant is only valid for dory2 models" }
+        if f.kv_box_prune { return "--kv-box-prune is only valid for dory2 models" }
+    }
+    if dory {
+        let m = f.kv_mode
+        if f.has_kv_mode && !(m == "per-loop" || m == "per_loop" || m == "last-loop" || m == "last_loop") {
+            return "--kv-mode must be per-loop or last-loop"
+        }
+        let q = f.kv_quant
+        if f.has_kv_quant && !(q == "fp16" || q == "f16" || q == "q8_0" || q == "q8" || q == "turbo3" || q == "t3") {
+            return "--kv-quant must be fp16, q8_0, or turbo3"
+        }
+    }
+    ""
 }
 
 /// The file name without `.gguf`.
@@ -106,22 +162,10 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
     let kv = if kv_dir.is_empty() { KvStore.off() } else { open_kv(g, m, kv_dir, kv_limit, kv_reserve)? }
     if kv.on() && gr.kv_bytes(KV_BLOCK) != kv.shape.payload() { fail bcpp.GpuError { message: "kv cache: block size does not match the graph" } }
     Engine {
-        host: Host { tok: move tok, style: style, model: model_name(path), no_think: no_think, ctx: most, widest: widest },
+        host: Host { tok: move tok, style: style, model: model_name(path), architecture: arch.clone(), no_think: no_think, ctx: most, widest: widest },
         gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, steps: 1, boot: std.perf.now_ns(),
         kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false,
     }
-}
-
-/// True when the GGUF metadata names the LFM3 hybrid architecture.
-priv fn model_is_lfm3(path: str) -> bool needs { std.sys.Fs } fails { bcpp.GpuError } {
-    let head = bcpp.read_head_file(path)?
-    (gguf.get_str(head, "general.architecture") ?? "") == "lfm3"
-}
-
-/// True when the GGUF metadata names the Dory 2.0 hybrid recurrent architecture.
-priv fn model_is_dory2(path: str) -> bool needs { std.sys.Fs } fails { bcpp.GpuError } {
-    let head = bcpp.read_head_file(path)?
-    (gguf.get_str(head, "general.architecture") ?? "") == "dory2"
 }
 
 priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
@@ -143,13 +187,44 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     }
 }
 
+priv fn print_out(text: str) needs { std.sys.Stdio } fails { bcpp.GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail bcpp.GpuError { message: "cannot write to stdout" }
+    }
+}
+
+/// True when the invocation asks for top-level help before any model flag parsing.
+pub fn wants_help(args: [str]) -> bool {
+    args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help"
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, bcpp.GpuSys } {
         try {
-            let f = parse_flags(std.os.args())?
-            if model_is_lfm3(f.model)? {
+            let args = std.os.args()
+            let prog = bcpp.program_name()
+            if wants_help(args) {
+                print_out(server_usage(prog))?
+                return 0u8
+            }
+            if args[0] == "--version" || args[0] == "-V" || args[0] == "version" {
+                print_out(bcpp.version_line(prog))?
+                return 0u8
+            }
+            let f = parse_flags(prog, args)?
+            let head = bcpp.read_head_file(f.model)?
+            let arch = gguf.get_str(head, "general.architecture") ?? ""
+            let ferr = arch_flag_error(arch, f)
+            if !ferr.is_empty() { fail bcpp.UsageError { message: ferr } }
+            if arch == "dory2" {
+                let default_loops = gguf.get_u32(head, "dory2.num_loops") ?? 4u32
+                let max_loops = gguf.get_u32(head, "dory2.loop_conditioning.max_loops") ?? 8u32
+                let merr = bcpp.dory2_model_options_error(default_loops, max_loops, f.loops, 0u32, false)
+                if !merr.is_empty() { fail bcpp.UsageError { message: merr } }
+            }
+            if arch == "lfm3" {
                 serve_lfm3(f.model, f.ctx, f.no_think, f.port, f.origins)?
-            } else if model_is_dory2(f.model)? {
+            } else if arch == "dory2" {
                 let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "1") ?? 1
                 let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
                 serve_dory2(f.model, f.ctx, f.no_think, f.port, f.origins, f.loops, f.kv_mode, f.kv_quant, f.kv_box_prune, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
@@ -158,9 +233,10 @@ pub fn main() -> u8 {
             }
             0u8
         } catch {
-            bcpp.GpuError { message } => { std.sys.Stdio.eprintln("error: $message"); 1u8 },
-            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: cannot serve: $kind $path"); 1u8 },
-            e => { std.sys.Stdio.eprintln("error: $e"); 1u8 },
+            bcpp.UsageError { message } => { std.sys.Stdio.eprintln("error: $message"); 2u8 }
+            bcpp.GpuError { message } => { std.sys.Stdio.eprintln("error: $message"); 1u8 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: cannot serve: $kind $path"); 1u8 }
+            e => { std.sys.Stdio.eprintln("error: $e"); 1u8 }
         }
     }
 }

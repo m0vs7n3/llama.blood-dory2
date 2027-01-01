@@ -1,0 +1,268 @@
+/// Server UX/API consistency tests: flags, health schema, route helpers, and unsupported fields.
+/// Uses a byte-level fake tokenizer, so no model file or GPU is needed.
+namespace llama_blood_server
+
+priv fn ux_tok(add_bos: bool) -> bcpp.Tokenizer {
+    let rank: Map<Vec<u8>, u32> = Map.new()
+    let vocab: Vec<Vec<u8>> = []
+    for b in 0u32..256 {
+        let key: Vec<u8> = [b.to_u8()]
+        rank.insert(key.clone(), b)
+        vocab.push(key)
+    }
+    let special: Vec<u32> = []
+    for name in [
+        "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
+        "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+        "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+    ] {
+        let id = vocab.len().to_u32()
+        vocab.push(std.bytes.of_str(name))
+        special.push(id)
+    }
+    bcpp.Tokenizer { rank: rank, vocab: vocab, special: special, bos: 256, eos: 258, add_bos: add_bos, max_digits: 3, tekken: false, eog: [] }
+}
+
+priv fn ux_host(backend: Backend, arch: str) -> Host {
+    Host { tok: ux_tok(true), style: bcpp.ChatStyle.ChatMl, model: "m", architecture: arch.clone(), no_think: false, ctx: 4096, widest: 128, backend: backend }
+}
+
+priv fn ux_parse_error(args: [str]) -> str {
+    try { let _f = parse_flags("llama-blood-server", args)?; "" } catch { bcpp.UsageError { message } => message }
+}
+
+priv fn ux_flag(args: [str]) -> Flags {
+    parse_flags("llama-blood-server", args) ?? Flags { model: "m", port: 0, ctx: 0, tail: 0, agents: 0, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 0, loops: 0, kv_mode: "", kv_quant: "", kv_box_prune: false, has_tail: false, has_agents: false, has_template: false, has_kv_dir: false, has_kv_gb: false, has_loops: false, has_kv_mode: false, has_kv_quant: false }
+}
+
+priv fn ux_chat_says(h: Host, extra: str) -> str {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]$extra}"
+    try {
+        let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?
+        "ok"
+    } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+}
+
+priv fn ux_completions_says(h: Host, extra: str) -> str {
+    let body = "{\"prompt\":\"hi\"$extra}"
+    try {
+        let _a = openai_completions_ask(h, parse_body(std.bytes.of_str(body))?, 1)?
+        "ok"
+    } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+}
+
+priv fn ux_responses_says(h: Host, extra: str) -> str {
+    let body = "{\"input\":\"hi\"$extra}"
+    try {
+        let _a = openai_responses_ask(h, parse_body(std.bytes.of_str(body))?, 1)?
+        "ok"
+    } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+}
+
+priv fn ux_anthropic_says(h: Host, extra: str) -> str {
+    let body = "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]$extra}"
+    try {
+        let _a = anthropic_ask(h, parse_body(std.bytes.of_str(body))?, 1, false)?
+        "ok"
+    } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+}
+
+test "LFM3 server flags parse defaults and reject bad values" {
+    let f = parse_flags("llama-blood-server", ["model.gguf"])?
+    assert f.port == 18091 && f.ctx == 8192 && f.tail == 1024 && f.agents == 16 && f.kv_gb == 20
+    assert f.kv_quant.is_empty() && !f.has_loops && !f.has_tail
+    let g = parse_flags("llama-blood-server", ["model.gguf", "--port", "0", "--ctx", "2048", "--loops", "4", "--kv-mode", "last-loop", "--kv-quant", "turbo3", "--kv-box-prune"])?
+    assert g.port == 0u16 && g.ctx == 2048 && g.loops == 4 && g.kv_mode == "last-loop" && g.kv_quant == "turbo3" && g.kv_box_prune
+    assert ux_parse_error([]).contains("MODEL is required")
+    assert ux_parse_error(["--port", "1"]).contains("unknown option --port")
+    assert ux_parse_error(["model.gguf", "--bogus", "1"]).contains("unknown option --bogus")
+    assert ux_parse_error(["model.gguf", "--port"]).contains("--port needs a value")
+    assert ux_parse_error(["model.gguf", "--loops", "9"]).contains("--loops must be from 1 to 8")
+    assert ux_parse_error(["model.gguf", "--kv-cache-size", "0"]).contains("--kv-cache-size must be from 1")
+}
+
+test "LFM3 server rejects flags ignored by the selected architecture" {
+    let lf = ux_flag(["m.gguf", "--tail", "512"])
+    assert arch_flag_error("lfm3", lf).contains("--tail is not supported for lfm3")
+    let lfa = ux_flag(["m.gguf", "--agents", "4"])
+    assert arch_flag_error("lfm3", lfa).contains("--agents is not supported for lfm3")
+    let lft = ux_flag(["m.gguf", "--chat-template", "chatml"])
+    assert arch_flag_error("lfm3", lft).contains("--chat-template is not supported for lfm3")
+    let lfc = ux_flag(["m.gguf", "--kv-cache-dir", "c"])
+    assert arch_flag_error("lfm3", lfc).contains("--kv-cache-dir is not supported for lfm3")
+    let lfq = ux_flag(["m.gguf", "--kv-cache-size", "2"])
+    assert arch_flag_error("lfm3", lfq).contains("--kv-cache-size is not supported for lfm3")
+    let lfl = ux_flag(["m.gguf", "--loops", "2"])
+    assert arch_flag_error("lfm3", lfl).contains("--loops is only valid for dory2")
+    let d2t = ux_flag(["m.gguf", "--tail", "512"])
+    assert arch_flag_error("dory2", d2t).contains("--tail is not supported for dory2")
+    let d2a = ux_flag(["m.gguf", "--agents", "4"])
+    assert arch_flag_error("dory2", d2a).contains("--agents is not supported for dory2")
+    let d2c = ux_flag(["m.gguf", "--chat-template", "chatml"])
+    assert arch_flag_error("dory2", d2c).contains("--chat-template is not supported for dory2")
+    let d2bad = ux_flag(["m.gguf", "--kv-mode", "bogus"])
+    assert arch_flag_error("dory2", d2bad).contains("--kv-mode must be per-loop or last-loop")
+    let d2qb = ux_flag(["m.gguf", "--kv-quant", "bogus"])
+    assert arch_flag_error("dory2", d2qb).contains("--kv-quant must be fp16")
+    let d2ok = ux_flag(["m.gguf", "--loops", "4", "--kv-mode", "last-loop", "--kv-quant", "q8_0", "--kv-cache-dir", "c", "--kv-cache-size", "2"])
+    assert arch_flag_error("dory2", d2ok).is_empty()
+    let gd = ux_flag(["m.gguf", "--loops", "2"])
+    assert arch_flag_error("llama", gd).contains("--loops is only valid for dory2")
+    let gbox = ux_flag(["m.gguf", "--kv-box-prune"])
+    assert arch_flag_error("llama", gbox).contains("--kv-box-prune is only valid for dory2")
+    let gok = ux_flag(["m.gguf", "--tail", "512", "--agents", "8", "--chat-template", "llama3", "--kv-cache-dir", "c"])
+    assert arch_flag_error("llama", gok).is_empty()
+}
+
+test "LFM3 server health schema is one superset across backends" {
+    let g = ux_host(Backend.Generic, "llama")
+    let s = health_json(g, 1, 2, 3, 4096, 0, 0, "")
+    let _sv = std.json.Value.parse(s)?
+    for key in ["\"status\":\"ok\"", "\"architecture\":\"llama\"", "\"model\":\"m\"", "\"ctx\":4096", "\"kv_bytes\":4096", "\"active\":1", "\"queued\":2", "\"steps\":3", "\"prefix_cache_hits\":0", "\"prefix_cache_tokens\":0", "\"version\":\"0.1.0\""] {
+        assert s.contains(key)
+    }
+    let l = ux_host(Backend.Lfm3, "lfm3")
+    let ls = health_json(l, 0, 0, 7, 1024, 3, 12, "")
+    assert ls.contains("\"architecture\":\"lfm3\"") && ls.contains("\"ctx\":4096") && ls.contains("\"prefix_cache_hits\":3") && ls.contains("\"prefix_cache_tokens\":12")
+    let d = ux_host(Backend.Dory2, "dory2")
+    let ds = health_json(d, 0, 1, 2, 2048, 1, 4, "\"loops\":4,\"kv_mode\":\"last_loop\",\"kv_quant\":\"turbo3\"")
+    let _dv = std.json.Value.parse(ds)?
+    assert ds.contains("\"architecture\":\"dory2\"") && ds.contains("\"ctx\":4096") && ds.contains("\"loops\":4") && ds.contains("\"kv_mode\":\"last_loop\"")
+    // Derived architecture when an older Host literal leaves architecture empty.
+    let d0 = Host { tok: ux_tok(false), style: bcpp.ChatStyle.ChatMl, model: "m", no_think: false, ctx: 16, widest: 4, backend: Backend.Dory2 }
+    assert health_json(d0, 0, 0, 0, 0, 0, 0, "").contains("\"architecture\":\"dory2\"")
+}
+
+test "LFM3 server model objects and path-selected error envelopes" {
+    let m = model_json("dory2-4b", 7)
+    let _mv = std.json.Value.parse(m)?
+    assert m.contains("\"id\":\"dory2-4b\"") && m.contains("\"object\":\"model\"") && m.contains("\"owned_by\":\"local\"")
+    let list = models_json("dory2-4b", 7)
+    assert list.contains("\"object\":\"list\"") && list.contains(m)
+    let nf = model_not_found_json("other")
+    assert nf.contains("\"code\":\"model_not_found\"") && nf.contains("model 'other' does not exist")
+    assert error_json_code(Api.OpenAi, 400, "bad", "unsupported_parameter").contains("\"code\":\"unsupported_parameter\"")
+    assert error_json_code(Api.OpenAi, 400, "bad", "").contains("\"code\":null")
+    assert error_json_code(Api.Anthropic, 400, "bad", "ignored").contains("\"type\":\"error\"")
+    assert api_for_path("/v1/messages") == Api.Anthropic
+    assert api_for_path("/v1/messages/count_tokens") == Api.Anthropic
+    assert api_for_path("/v1/messages/extra") == Api.Anthropic
+    assert api_for_path("/v1/chat/completions") == Api.OpenAi
+}
+
+test "LFM3 server rejects known unsupported OpenAI chat fields with 400" {
+    let h = ux_host(Backend.Dory2, "dory2")
+    assert ux_chat_says(h, "").is_empty() == false
+    for extra in [
+        ",\"response_format\":{\"type\":\"json_object\"}",
+        ",\"logprobs\":true",
+        ",\"top_logprobs\":5",
+        ",\"best_of\":2",
+        ",\"presence_penalty\":0.5",
+        ",\"frequency_penalty\":0.5",
+        ",\"logit_bias\":{}",
+        ",\"parallel_tool_calls\":true",
+        ",\"tool_choice\":\"required\"",
+        ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}",
+    ] {
+        let r = ux_chat_says(h, extra)
+        assert r.contains("400|unsupported_parameter|") || r.contains("|unsupported_parameter|")
+    }
+    assert ux_chat_says(h, ",\"n\":2").contains("n above 1 is not supported")
+    assert ux_chat_says(h, ",\"n\":2").contains("unsupported_parameter")
+    assert ux_chat_says(h, ",\"tool_choice\":\"auto\"").is_empty() == false
+    assert !ux_chat_says(h, ",\"tool_choice\":\"auto\"").contains("unsupported_parameter")
+    assert !ux_chat_says(h, ",\"tool_choice\":\"none\"").contains("unsupported_parameter")
+    assert ux_chat_says(h, ",\"unknown_option\":1").is_empty() == false
+}
+
+test "LFM3 server rejects known unsupported completions and responses fields" {
+    let h = ux_host(Backend.Dory2, "dory2")
+    for extra in [",\"logprobs\":1", ",\"echo\":true", ",\"response_format\":{\"type\":\"text\"}", ",\"best_of\":2", ",\"presence_penalty\":0.2", ",\"user\":\"u\""] {
+        assert ux_completions_says(h, extra).contains("400|unsupported_parameter|")
+    }
+    for extra in [",\"logprobs\":true", ",\"response_format\":{\"type\":\"json_object\"}", ",\"best_of\":2", ",\"previous_response_id\":\"resp_1\"", ",\"store\":true", ",\"reasoning\":{\"effort\":\"high\"}", ",\"n\":2"] {
+        let r = ux_responses_says(h, extra)
+        assert r.contains("unsupported_parameter")
+    }
+    assert !ux_responses_says(h, ",\"tool_choice\":\"auto\"").contains("unsupported_parameter")
+    assert ux_responses_says(h, ",\"tool_choice\":\"required\"").contains("unsupported_parameter")
+}
+
+test "LFM3 server rejects known unsupported Anthropic fields and tool choices" {
+    let h = ux_host(Backend.Dory2, "dory2")
+    assert !ux_anthropic_says(h, "").contains("unsupported_parameter")
+    for extra in [
+        ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}",
+        ",\"metadata\":{\"user_id\":\"u\"}",
+        ",\"tool_choice\":{\"type\":\"any\"}",
+        ",\"tool_choice\":{\"type\":\"tool\",\"name\":\"f\"}",
+    ] {
+        assert ux_anthropic_says(h, extra).contains("400|unsupported_parameter|")
+    }
+    assert !ux_anthropic_says(h, ",\"tool_choice\":{\"type\":\"auto\"}").contains("unsupported_parameter")
+    assert !ux_anthropic_says(h, ",\"tool_choice\":{\"type\":\"none\"}").contains("unsupported_parameter")
+}
+
+test "LFM3 server error codes cover invalid JSON and context overflow" {
+    let probe = ux_tok(true)
+    assert probe.special_id("<think>") is .Some(_)
+    assert probe.special.len() == 12
+    assert probe.vocab.len() == 268
+    let h = Host { tok: ux_tok(false), style: bcpp.ChatStyle.ChatMl, model: "m", architecture: "dory2".clone(), no_think: false, ctx: 64, widest: 128, backend: Backend.Dory2 }
+    let badjson = try { let _v = parse_body(std.bytes.of_str("{"))?; "ok" } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+    assert badjson == "400|invalid_json|the body is not valid JSON"
+    assert h.tok.special_id("<think>") is .Some(_)
+    let long: str = ""
+    for _i in 0u64..200 { long.push(" word") }
+    let pmsgs: Vec<bcpp.ChatMsg> = [bcpp.ChatMsg { role: bcpp.ChatRole.User, text: "hi", calls: [] }]
+    let enc_err: str = try { let _ids = bcpp.dory2_chat_encode(h.tok, pmsgs, [], true, false)?; "ok" } catch { bcpp.GpuError { message } => message }
+    assert enc_err == "ok"
+    let r = ux_chat_says(h, "")
+    assert r == "ok"
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"$long\"}]}"
+    let over = try { let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { status, code, message } => "${status}|${code}|${message}" }
+    assert over.contains("400|context_length_exceeded|")
+}
+
+test "LFM3 server usage lists architecture flags and the safe default port" {
+    let u = server_usage("llama-blood-server")
+    assert u.starts_with("usage: llama-blood-server MODEL")
+    for flag in ["--port", "--ctx", "--no-think", "--allow-origin", "--tail", "--agents", "--chat-template", "--kv-cache-dir", "--kv-cache-size", "--loops", "--kv-mode", "--kv-quant", "--kv-box-prune"] {
+        assert u.contains(flag)
+    }
+    assert u.contains("default 18091") && u.contains("Dory2 models") && u.contains("LFM3 models")
+    assert DEFAULT_PORT == 18091u16
+}
+
+test "LFM3 server treats help, version, and unknown first tokens correctly" {
+    let none: Vec<str> = []
+    assert wants_help(none)
+    let h: Vec<str> = ["--help"]
+    assert wants_help(h)
+    let hp: Vec<str> = ["help"]
+    assert wants_help(hp)
+    let hs: Vec<str> = ["-h"]
+    assert wants_help(hs)
+    let model: Vec<str> = ["model.gguf", "--port", "18091"]
+    assert !wants_help(model)
+    assert bcpp.version_line("llama-blood-server") == "llama-blood-server 0.1.0\n"
+}
+
+test "LFM3 server Anthropic error envelope matches count_tokens paths" {
+    assert api_for_path("/v1/messages/count_tokens") == Api.Anthropic
+    assert api_for_path("/v1/messages/") == Api.Anthropic
+    let e = error_json(api_for_path("/v1/messages/count_tokens"), 404, "no such route")
+    assert e.starts_with("{\"type\":\"error\",\"error\":{")
+    let o = error_json(api_for_path("/v1/models/other"), 404, "model 'other' does not exist")
+    assert o.contains("\"error\"") && !o.starts_with("{\"type\":\"error\"")
+}
+
+test "LFM3 server completions keeps array prompt rejection and unsupported fields" {
+    let h = ux_host(Backend.Dory2, "dory2")
+    let body = "{\"prompt\":[\"a\",\"b\"]}"
+    let arr = try { let _a = openai_completions_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { status, message, code } => "${status}|${code}|${message}" }
+    assert arr.contains("400|") && arr.contains("array prompts are not supported")
+    assert ux_completions_says(h, ",\"logprobs\":1").contains("400|unsupported_parameter|logprobs is not supported")
+    assert ux_completions_says(h, ",\"response_format\":{\"type\":\"json_object\"}").contains("400|unsupported_parameter|response_format is not supported")
+}

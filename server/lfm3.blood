@@ -17,6 +17,8 @@ priv const LF_COMPLETIONS: u32 = 5
 priv const LF_RESPONSES: u32 = 6
 priv const LF_PREFLIGHT: u32 = 7
 priv const LF_PREFLIGHTS: u32 = 6
+priv const LF_MODEL: u32 = 13
+priv const LF_V1_HEALTH: u32 = 14
 
 priv const LF_THINK_OPEN: str = "<think>"
 priv const LF_THINK_CLOSE: str = "</think>"
@@ -309,7 +311,7 @@ pub fn Lfm3Engine.open(path: str, ctx: u32, no_think: bool) -> Lfm3Engine needs 
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
     Lfm3Engine {
         host: Host {
-            tok: move tok, style: bcpp.ChatStyle.ChatMl, model: model_name(path), no_think: no_think,
+            tok: move tok, style: bcpp.ChatStyle.ChatMl, model: model_name(path), architecture: "lfm3".clone(), no_think: no_think,
             ctx: most, widest: widest, backend: Backend.Lfm3,
         },
         gens: [], steps: 1, boot: std.perf.now_ns(), gr: move gr, initial: initial,
@@ -336,7 +338,7 @@ priv fn Lfm3Engine.other_running(en: Lfm3Engine, id: u64) -> bool {
 
 /// Queues a request under the unique `id`.
 pub fn Lfm3Engine.add(mut en: Lfm3Engine, id: u64, api: Api, move a: Ask, created: i64) fails { Refused } {
-    if en.gens.len() >= LF_MAX_LIVE { fail Refused { status: 503, message: "the server already has $LF_MAX_LIVE requests" } }
+    if en.gens.len() >= LF_MAX_LIVE { fail Refused { status: 503, message: "the server already has $LF_MAX_LIVE requests", code: "overloaded" } }
     let sampler: Option<bcpp.Sampler> = .None
     if !a.sp.is_plain_greedy() {
         let s = bcpp.Sampler.new(a.sp)
@@ -603,7 +605,7 @@ priv fn lfm3_api_of(route: u32) -> Api {
 }
 
 priv fn lfm3_refusal(route: u32, r: Refused) -> http.Response {
-    lfm3_json(r.status, error_json(lfm3_api_of(route), r.status, r.message))
+    lfm3_json(r.status, error_json_code(lfm3_api_of(route), r.status, r.message, r.code))
 }
 
 priv fn lfm3_cors(move r: http.Response, origin: Option<str>) -> http.Response {
@@ -625,8 +627,12 @@ priv fn lfm3_answer(mut en: Lfm3Engine, meta: http.RequestMeta, req: http.Reques
     let origin = req.header("origin")
     let route = meta.route_id
     let reply = match route {
-        LF_HEALTH => lfm3_json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps},\"prefix_cache_hits\":${en.cache_hits},\"prefix_cache_tokens\":${en.cache_tokens}}")
-        LF_MODELS => lfm3_json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        LF_HEALTH | LF_V1_HEALTH => lfm3_json(200, health_json(en.host, en.count(Phase.Running), en.count(Phase.Waiting), en.steps, en.gr.kv_bytes, en.cache_hits, en.cache_tokens, ""))
+        LF_MODELS => lfm3_json(200, models_json(en.host.model, created))
+        LF_MODEL => {
+            let id = req.param(0) ?? ""
+            if id == en.host.model { lfm3_json(200, model_json(en.host.model, created)) } else { lfm3_json(404, model_not_found_json(id)) }
+        }
         r if r >= LF_PREFLIGHT && r < LF_PREFLIGHT + LF_PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         LF_CHAT | LF_MESSAGES | LF_COUNT | LF_COMPLETIONS | LF_RESPONSES => try {
             let v = parse_body(req.body_bytes())?
@@ -649,8 +655,8 @@ priv fn lfm3_answer(mut en: Lfm3Engine, meta: http.RequestMeta, req: http.Reques
         }
         _ => {
             let status = if meta.match_status == 405 { 405u16 } else { 404u16 }
-            let api = if (std.text.from_utf8_slice(req.path()) ?? "") == "/v1/messages" { Api.Anthropic } else { Api.OpenAi }
-            lfm3_json(status, error_json(api, status, if status == 405 { "wrong method for this route" } else { "no such route" }))
+            let path = std.text.from_utf8_slice(req.path()) catch { std.Malformed { .. } => "" }
+            lfm3_json(status, error_json(api_for_path(path), status, if status == 405 { "wrong method for this route" } else { "no such route" }))
         }
     }
     http.Outcome.Reply(lfm3_cors(move reply, origin))
@@ -667,6 +673,8 @@ pub layer ServerLfm3(state: std.sync.Shared<std.sync.Mutex<Lfm3Engine>>, access:
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", LF_HEALTH)?
         b.add(.Get, "/v1/models", LF_MODELS)?
+        b.add(.Get, "/v1/models/{id}", LF_MODEL)?
+        b.add(.Get, "/v1/health", LF_V1_HEALTH)?
         b.add(.Post, "/v1/chat/completions", LF_CHAT)?
         b.add(.Post, "/v1/messages", LF_MESSAGES)?
         b.add(.Post, "/v1/messages/count_tokens", LF_COUNT)?

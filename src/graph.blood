@@ -342,6 +342,16 @@ pub fn Graph.truncate(mut gr: Graph, n: u32) fails { GpuError } {
 /// Empties the shared cache.
 pub fn Graph.reset(mut gr: Graph) { gr.prefix_len = 0 }
 
+/// Total allocated K and V cache bytes (shared prefix plus agent tail).
+pub fn Graph.kv_bytes_alloc(gr: Graph) -> u64 {
+    let c = gr.config
+    let l = c.layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let shared_elems = l * gd * gr.cap_p.to_u64()
+    let tail_elems = gr.rows.to_u64() * l * gd * gr.cap_t.to_u64()
+    4 * (shared_elems + tail_elems)
+}
+
 /// Bytes of K and V for `n` tokens of the shared cache, as `export_block` lays them out.
 pub fn Graph.kv_bytes(gr: Graph, n: u32) -> u64 {
     let c = gr.config

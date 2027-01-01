@@ -16,6 +16,8 @@ priv const D2_COMPLETIONS: u32 = 5
 priv const D2_RESPONSES: u32 = 6
 priv const D2_PREFLIGHT: u32 = 7
 priv const D2_PREFLIGHTS: u32 = 6
+priv const D2_MODEL: u32 = 13
+priv const D2_V1_HEALTH: u32 = 14
 
 pub struct Dory2Gen {
     pub id: u64
@@ -74,6 +76,9 @@ pub fn Dory2Engine.open(path: str, ctx: u32, no_think: bool, loops: u32, kv_mode
     let tok = bcpp.Tokenizer.from_head(m.head)?
     tok.check_model(m.meta.config.n_vocab)?
     let use_loops = if loops == 0u32 { m.meta.default_loops } else { loops }
+    if use_loops == 0u32 || use_loops > m.meta.max_loops {
+        fail bcpp.GpuError { message: "--loops $use_loops is outside this model's supported range 1..${m.meta.max_loops}" }
+    }
     let use_last = if kv_mode == "last-loop" || kv_mode == "last_loop" { true }
         else if kv_mode == "per-loop" || kv_mode == "per_loop" { false }
         else if kv_mode.is_empty() { m.meta.default_last_loop }
@@ -92,7 +97,7 @@ pub fn Dory2Engine.open(path: str, ctx: u32, no_think: bool, loops: u32, kv_mode
     let qname = if kvq == bcpp.DORY2_KV_Q8 { "q8_0" } else if kvq == bcpp.DORY2_KV_T3 { "turbo3" } else { "fp16" }
     Dory2Engine {
         host: Host {
-            tok: move tok, style: bcpp.ChatStyle.ChatMl, model: model_name(path), no_think: no_think,
+            tok: move tok, style: bcpp.ChatStyle.ChatMl, model: model_name(path), architecture: "dory2".clone(), no_think: no_think,
             ctx: most, widest: widest, backend: Backend.Dory2,
         },
         gens: [], steps: 1, boot: std.perf.now_ns(),
@@ -121,7 +126,7 @@ priv fn Dory2Engine.other_running(en: Dory2Engine, id: u64) -> bool {
 }
 
 priv fn Dory2Engine.add(mut en: Dory2Engine, id: u64, api: Api, move a: Ask, created: i64) fails { Refused } {
-    if en.gens.len() >= LF_MAX_LIVE { fail Refused { status: 503, message: "the server already has $LF_MAX_LIVE requests" } }
+    if en.gens.len() >= LF_MAX_LIVE { fail Refused { status: 503, message: "the server already has $LF_MAX_LIVE requests", code: "overloaded" } }
     let sampler: Option<bcpp.Sampler> = Option.None
     if !a.sp.is_plain_greedy() {
         let s = bcpp.Sampler.new(a.sp)
@@ -320,9 +325,14 @@ priv fn d2s_answer(mut en: Dory2Engine, meta: http.RequestMeta, req: http.Reques
     let origin = req.header("origin")
     let route = meta.route_id
     let mode_s = if en.last_loop { "last_loop" } else { "per_loop" }
+    let extra = "\"loops\":${en.loops},\"kv_mode\":\"$mode_s\",\"kv_quant\":\"${en.kv_quant_name}\",\"kv_box_prune\":${en.kv_box_prune}"
     let reply = match route {
-        D2_HEALTH => lfm3_json(200, "{\"status\":\"ok\",\"architecture\":\"dory2\",\"model\":${quote(en.host.model)},\"loops\":${en.loops},\"kv_mode\":\"$mode_s\",\"kv_quant\":\"${en.kv_quant_name}\",\"kv_bytes\":${en.kv_bytes},\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps},\"prefix_cache_hits\":${en.cache_hits},\"prefix_cache_tokens\":${en.cache_tokens}}")
-        D2_MODELS => lfm3_json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        D2_HEALTH | D2_V1_HEALTH => lfm3_json(200, health_json(en.host, en.count(Phase.Running), en.count(Phase.Waiting), en.steps, en.kv_bytes, en.cache_hits, en.cache_tokens, extra))
+        D2_MODELS => lfm3_json(200, models_json(en.host.model, created))
+        D2_MODEL => {
+            let id = req.param(0) ?? ""
+            if id == en.host.model { lfm3_json(200, model_json(en.host.model, created)) } else { lfm3_json(404, model_not_found_json(id)) }
+        }
         r if r >= D2_PREFLIGHT && r < D2_PREFLIGHT + D2_PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         D2_CHAT | D2_MESSAGES | D2_COUNT | D2_COMPLETIONS | D2_RESPONSES => try {
             let v = parse_body(req.body_bytes())?
@@ -345,8 +355,8 @@ priv fn d2s_answer(mut en: Dory2Engine, meta: http.RequestMeta, req: http.Reques
         }
         _ => {
             let status = if meta.match_status == 405 { 405u16 } else { 404u16 }
-            let api = if (std.text.from_utf8_slice(req.path()) ?? "") == "/v1/messages" { Api.Anthropic } else { Api.OpenAi }
-            lfm3_json(status, error_json(api, status, if status == 405 { "wrong method for this route" } else { "no such route" }))
+            let path = std.text.from_utf8_slice(req.path()) catch { std.Malformed { .. } => "" }
+            lfm3_json(status, error_json(api_for_path(path), status, if status == 405 { "wrong method for this route" } else { "no such route" }))
         }
     }
     http.Outcome.Reply(lfm3_cors(move reply, origin))
@@ -356,6 +366,8 @@ pub layer ServerDory2(state: std.sync.Shared<std.sync.Mutex<Dory2Engine>>, acces
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", D2_HEALTH)?
         b.add(.Get, "/v1/models", D2_MODELS)?
+        b.add(.Get, "/v1/models/{id}", D2_MODEL)?
+        b.add(.Get, "/v1/health", D2_V1_HEALTH)?
         b.add(.Post, "/v1/chat/completions", D2_CHAT)?
         b.add(.Post, "/v1/messages", D2_MESSAGES)?
         b.add(.Post, "/v1/messages/count_tokens", D2_COUNT)?

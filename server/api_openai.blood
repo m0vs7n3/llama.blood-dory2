@@ -3,9 +3,19 @@ namespace llama_blood_server
 
 /// Checks a request body and builds its prompt.
 pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
+    require_absent(v, ["logprobs", "top_logprobs", "response_format", "presence_penalty", "frequency_penalty", "logit_bias", "parallel_tool_calls", "user", "functions", "function_call", "best_of", "modalities", "audio", "prediction", "reasoning_effort", "service_tier", "metadata", "store", "web_search_options"])?
     let tools: Vec<std.json.Value> = []
     let names: Vec<str> = []
-    let off = if field(v, "tool_choice") is .Some(c) { c.as_str() is .Some("none") } else { false }
+    let off = false
+    if field(v, "tool_choice") is .Some(c) {
+        if c.as_str() is .Some(choice) {
+            if choice == "none" { off = true }
+            else if choice == "auto" {}
+            else { fail bad_code("tool_choice $choice is not supported; use auto or none", "unsupported_parameter") }
+        } else {
+            fail bad_code("tool_choice objects are not supported; use auto or none", "unsupported_parameter")
+        }
+    }
     if field(v, "tools") is .Some(list) {
         if !list.is_array() { fail bad("tools must be a list") }
         for i in 0u64..list.len() {
@@ -24,7 +34,7 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
         let .Some(m) = list.at_view(i) else { break }
         msgs.push(openai_message(h, m)?)
     }
-    if opt_count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
+    if opt_count(v, "n")? > 1 { fail bad_code("n above 1 is not supported", "unsupported_parameter") }
     let max = opt_count(v, "max_completion_tokens")?
     if max == 0 { max = opt_count(v, "max_tokens")? }
     let usage = false

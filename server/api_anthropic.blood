@@ -3,6 +3,7 @@ namespace llama_blood_server
 
 /// Checks a request body and builds its prompt. `count` is for `count_tokens`, which needs no `max_tokens`.
 pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask fails { Refused } {
+    require_absent(v, ["thinking", "metadata", "service_tier", "mcp_servers", "container", "context_management", "output_config"])?
     let msgs: Vec<bcpp.ChatMsg> = []
     if field(v, "system") is .Some(s) { msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text_of(s)? }) }
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
@@ -13,7 +14,11 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
     }
     let off = false
     if field(v, "tool_choice") is .Some(c) {
-        if field(c, "type") is .Some(t) { off = t.as_str() is .Some("none") }
+        let .Some(t) = field(c, "type") else { fail bad_code("tool_choice.type is missing", "unsupported_parameter") }
+        let .Some(kind) = t.as_str() else { fail bad_code("tool_choice.type must be a string", "unsupported_parameter") }
+        if kind == "none" { off = true }
+        else if kind == "auto" {}
+        else { fail bad_code("tool_choice type $kind is not supported; use auto or none", "unsupported_parameter") }
     }
     let tools: Vec<std.json.Value> = []
     let names: Vec<str> = []

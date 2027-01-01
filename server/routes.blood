@@ -11,6 +11,8 @@ priv const R_RESPONSES: u32 = 6
 /// OPTIONS on each path, from this id up. Every route needs its own id.
 priv const R_PREFLIGHT: u32 = 7
 priv const PREFLIGHTS: u32 = 6
+priv const R_MODEL: u32 = 13
+priv const R_V1_HEALTH: u32 = 14
 
 /// Who may talk to the server.
 pub struct Access {
@@ -50,7 +52,7 @@ priv fn api_of(route: u32) -> Api {
 
 priv fn json(status: u16, body: str) -> http.Response { http.Response.text(status, body.clone()).with_content_type("application/json") }
 
-priv fn refusal(route: u32, r: Refused) -> http.Response { json(r.status, error_json(api_of(route), r.status, r.message)) }
+priv fn refusal(route: u32, r: Refused) -> http.Response { json(r.status, error_json_code(api_of(route), r.status, r.message, r.code)) }
 
 /// CORS headers, only for a request whose `Origin` is on the allow list.
 priv fn cors(move r: http.Response, origin: Option<str>) -> http.Response {
@@ -84,8 +86,12 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
     let origin = req.header("origin")
     let route = meta.route_id
     let reply = match route {
-        R_HEALTH => json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps}}")
-        R_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        R_HEALTH | R_V1_HEALTH => json(200, health_json(en.host, en.count(Phase.Running), en.count(Phase.Waiting), en.steps, en.gr.kv_bytes_alloc(), 0, 0, ""))
+        R_MODELS => json(200, models_json(en.host.model, created))
+        R_MODEL => {
+            let id = req.param(0) ?? ""
+            if id == en.host.model { json(200, model_json(en.host.model, created)) } else { json(404, model_not_found_json(id)) }
+        }
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         R_CHAT | R_MESSAGES | R_COUNT | R_COMPLETIONS | R_RESPONSES => try {
             let a = ask(en, route, req.body_bytes())?
@@ -101,8 +107,8 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
         }
         _ => {
             let status = if meta.match_status == 405 { 405u16 } else { 404u16 }
-            let api = if (std.text.from_utf8_slice(req.path()) ?? "") == "/v1/messages" { Api.Anthropic } else { Api.OpenAi }
-            json(status, error_json(api, status, if status == 405 { "wrong method for this route" } else { "no such route" }))
+            let path = std.text.from_utf8_slice(req.path()) catch { std.Malformed { .. } => "" }
+            json(status, error_json(api_for_path(path), status, if status == 405 { "wrong method for this route" } else { "no such route" }))
         }
     }
     http.Outcome.Reply(cors(move reply, origin))
@@ -113,6 +119,8 @@ pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access,
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", R_HEALTH)?
         b.add(.Get, "/v1/models", R_MODELS)?
+        b.add(.Get, "/v1/models/{id}", R_MODEL)?
+        b.add(.Get, "/v1/health", R_V1_HEALTH)?
         b.add(.Post, "/v1/chat/completions", R_CHAT)?
         b.add(.Post, "/v1/messages", R_MESSAGES)?
         b.add(.Post, "/v1/messages/count_tokens", R_COUNT)?

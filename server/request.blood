@@ -6,6 +6,7 @@ namespace llama_blood_server
 pub struct Refused {
     pub status: u16
     pub message: str
+    pub code: str = ""
 }
 
 /// Which generation backend loaded the model.
@@ -30,6 +31,8 @@ pub struct Host {
     /// Longest token in bytes, to refuse a hopeless prompt before it is tokenized.
     pub widest: u64
     pub backend: Backend = Backend.Generic
+    /// GGUF `general.architecture` value when known (lfm3, dory2, llama, qwen2, ...).
+    pub architecture: str = ""
 }
 
 /// A checked generation request.
@@ -55,9 +58,22 @@ priv const MAX_STOPS: u64 = 16
 
 pub fn bad(message: str) -> Refused { Refused { status: 400, message: message.clone() } }
 
+pub fn bad_code(message: str, code: str) -> Refused {
+    Refused { status: 400, message: message.clone(), code: code.clone() }
+}
+
+/// Reject a field the server knows but does not implement, with an explicit 400.
+pub fn require_absent(v: std.json.Value, keys: [str]) fails { Refused } {
+    for key in keys {
+        if field(v, key) is .Some(_) {
+            fail bad_code("$key is not supported by this server", "unsupported_parameter")
+        }
+    }
+}
+
 /// Parses a request body, which must be a JSON object.
 pub fn parse_body(body: [u8]) -> std.json.Value fails { Refused } {
-    let v = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail bad("the body is not valid JSON") }
+    let v = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail bad_code("the body is not valid JSON", "invalid_json") }
     if !v.is_object() { fail bad("the body must be a JSON object") }
     v
 }
@@ -224,23 +240,23 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
         run = std.num.max(run, longest_run(t))
     }
     let least = bytes / h.widest
-    if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
+    if least > h.ctx.to_u64() { fail bad_code("the prompt has at least $least tokens, more than the context size of ${h.ctx}", "context_length_exceeded") }
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
     if h.backend == Backend.Lfm3 {
         let ids = bcpp.lfm3_chat_encode(h.tok, msgs, texts, !no_think, false) catch { bcpp.GpuError { message } => fail bad(message) }
-        if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+        if ids.len() > h.ctx.to_u64() { fail bad_code("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}", "context_length_exceeded") }
         return ids
     }
     if h.backend == Backend.Dory2 {
         let ids = bcpp.dory2_chat_encode(h.tok, msgs, texts, !no_think, false) catch { bcpp.GpuError { message } => fail bad(message) }
-        if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+        if ids.len() > h.ctx.to_u64() { fail bad_code("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}", "context_length_exceeded") }
         return ids
     }
     let ids = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
     if no_think && h.style == bcpp.ChatStyle.ChatMl {
         bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
     }
-    if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+    if ids.len() > h.ctx.to_u64() { fail bad_code("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}", "context_length_exceeded") }
     ids
 }
 
@@ -248,13 +264,51 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
 pub fn raw_prompt(h: Host, text: str) -> Vec<u32> fails { Refused } {
     if text.is_empty() { fail bad("prompt must not be empty") }
     let least = text.len() / h.widest
-    if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
+    if least > h.ctx.to_u64() { fail bad_code("the prompt has at least $least tokens, more than the context size of ${h.ctx}", "context_length_exceeded") }
     let run = longest_run(text)
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
     let ids = h.tok.encode(text, h.tok.add_bos)
     if ids.is_empty() { fail bad("prompt must not be empty") }
-    if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }
+    if ids.len() > h.ctx.to_u64() { fail bad_code("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}", "context_length_exceeded") }
     ids
 }
 
 pub fn quote(s: str) -> str { std.json.encode<str>(s) }
+
+
+/// Architecture name reported by `/health` and `/v1/models` metadata.
+pub fn host_architecture(h: Host) -> str {
+    if !h.architecture.is_empty() { return h.architecture.clone() }
+    match h.backend {
+        .Lfm3 => "lfm3"
+        .Dory2 => "dory2"
+        .Generic => ""
+    }
+}
+
+/// One superset `/health` object emitted by every engine. `extra` is an optional
+/// comma-separated JSON fragment without leading comma (for backend-specific fields).
+pub fn health_json(h: Host, active: u64, queued: u64, steps: u64, kv_bytes: u64, hits: u64, tokens: u64, extra: str) -> str {
+    let more: str = if extra.is_empty() { "" } else { ",${extra}" }
+    "{\"status\":\"ok\",\"architecture\":${quote(host_architecture(h))},\"model\":${quote(h.model)},\"ctx\":${h.ctx},\"kv_bytes\":${kv_bytes},\"active\":${active},\"queued\":${queued},\"steps\":${steps},\"prefix_cache_hits\":${hits},\"prefix_cache_tokens\":${tokens},\"version\":\"${bcpp.VERSION}\"${more}}"
+}
+
+/// OpenAI `/v1/models` entry.
+pub fn model_json(id: str, created: i64) -> str {
+    "{\"id\":${quote(id)},\"object\":\"model\",\"created\":${created},\"owned_by\":\"local\"}"
+}
+
+/// OpenAI `/v1/models` list with the single served model.
+pub fn models_json(id: str, created: i64) -> str {
+    "{\"object\":\"list\",\"data\":[${model_json(id, created)}]}"
+}
+
+/// OpenAI-style `model_not_found` error for `GET /v1/models/{id}`.
+pub fn model_not_found_json(id: str) -> str {
+    error_json_code(Api.OpenAi, 404, "model '$id' does not exist", "model_not_found")
+}
+
+/// The error shape an unknown path should use: Anthropic for `/v1/messages...`, OpenAI otherwise.
+pub fn api_for_path(path: str) -> Api {
+    if path.starts_with("/v1/messages") { Api.Anthropic } else { Api.OpenAi }
+}
