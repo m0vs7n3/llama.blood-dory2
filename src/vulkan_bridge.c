@@ -799,7 +799,6 @@ static int32_t bc_try_import_host_mmap(bc_dev *d, void *m, size_t map_len, size_
     uint64_t align = d->ext_host_align ? d->ext_host_align : (uint64_t)getpagesize();
     if (align == 0 || (align & (align - 1)) != 0) return -1;
     if (file_len > SIZE_MAX - 8 || map_len < file_len + 8) return -1;
-    if (d->max_buffer < 8 || (uint64_t)map_len > d->max_buffer) return -1;
     if (((uintptr_t)m & (align - 1)) != 0 || (map_len & (align - 1)) != 0) return -1;
     VkMemoryHostPointerPropertiesEXT hp = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
@@ -1788,10 +1787,7 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
         infos[i].buffer = b->vkbuf;
         infos[i].offset = aoff;
         uint64_t avail = b->alloc_len - aoff;
-        if (d->max_buffer && avail > d->max_buffer) {
-            return bc_fail("buffer binding exceeds maxStorageBufferRange");
-        }
-        infos[i].range = avail;
+        infos[i].range = (d->max_buffer && avail > d->max_buffer) ? d->max_buffer : avail;
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = set;
         writes[i].dstBinding = idx;
