@@ -4,40 +4,41 @@
   "provenance": {
     "method": "git-tracked hand-written source lines: .blood .c .h .cpp .hpp .m .mm .metal .cu .cuh .comp .inc .glsl .py .sh plus Makefile/CMakeLists.txt; excludes generated/vendored/assets/results/models/docs reference trees",
     "w0_commit": "4415d66",
-    "final_source_commit": "831f645",
+    "final_source_commit": "9d43840",
     "measured_on": "2027-01-01",
     "w0_loc": 47560,
     "target_reduction_pct": 15,
     "inc_template_loc": 1323,
-    "loc_scope": "product and tooling source at 831f645 on improve/server-api, excluding the mandated audit scanner tools/bullshit_scan.py",
+    "loc_scope": "product and tooling source at 9d43840 on improve/integration, excluding the mandated audit scanner tools/bullshit_scan.py",
     "scanner_loc_excluded": 593
   },
   "loc": {
     "w0": 47560,
-    "final": 40447,
-    "saved": 7113,
-    "saved_pct": 14.96,
+    "final": 41065,
+    "saved": 6495,
+    "saved_pct": 13.66,
     "target_15pct_loc": 40426,
-    "below_target_loc": -21,
+    "below_target_loc": -639,
     "files_w0": 199,
-    "files_final": 229,
-    "final_including_scanner_loc": 41040,
-    "files_final_including_scanner": 230,
-    "saved_including_scanner_loc": 6520,
-    "saved_including_scanner_pct": 13.71,
-    "below_target_loc_including_scanner": -614,
-    "above_target_loc": 21,
+    "files_final": 230,
+    "final_including_scanner_loc": 41658,
+    "files_final_including_scanner": 231,
+    "saved_including_scanner_loc": 5902,
+    "saved_including_scanner_pct": 12.41,
+    "below_target_loc_including_scanner": -1232,
+    "above_target_loc": 639,
     "feature_added_loc": 623,
-    "above_target_loc_including_scanner": 614,
-    "prior_below_target_loc": 602,
-    "prior_final_loc": 39824,
-    "prior_scanner_inclusive_margin_loc": 9
+    "above_target_loc_including_scanner": 1232,
+    "prior_below_target_loc": -21,
+    "prior_final_loc": 40447,
+    "prior_scanner_inclusive_margin_loc": -614,
+    "security_added_loc": 618
   },
   "docs": {
     "readme_lines_w0": 220,
     "readme_lines_final": 140,
     "markdown_lines_w0": 2225,
-    "markdown_lines_final": 2925,
+    "markdown_lines_final": 2982,
     "doc_dup_lines_w0": 1,
     "doc_dup_paras_w0": 0,
     "doc_dup_lines_final": 2,
@@ -71,12 +72,12 @@
     {
       "path": "src/vulkan_bridge.c",
       "w0": 2013,
-      "final": 2036
+      "final": 2032
     },
     {
       "path": "src/dory2.blood",
       "w0": 1755,
-      "final": 1782
+      "final": 1796
     },
     {
       "path": "src/lfm3.blood",
@@ -87,6 +88,7 @@
   "test_counts": {
     "blood_unit_dory2": "2/2",
     "blood_unit_lfm3_d1": "15/15",
+    "blood_unit_dory2_kv": "5/5",
     "server_lfm3": "12/12",
     "oracle_prompts_exact": "56/60",
     "agent_parity_tokens_exact": "32/32",

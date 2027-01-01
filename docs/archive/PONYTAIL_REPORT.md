@@ -3,9 +3,11 @@
 ## Provenance and method
 
 - Scope: git-tracked hand-written source and documentation in this repository.
-  W0 reference commit `4415d66`; final source commit `831f645` on branch `improve/server-api`
-  (adds `/v1/completions` and `/v1/responses` routes, request parsers, reply encoders, and
-  CPU unit tests; this docs commit does not change source counts).
+  W0 reference commit `4415d66`; final source commit `9d43840` on branch
+  `improve/integration` (includes the `/v1/completions` and `/v1/responses` routes, cache
+  path/permission/symlink/state validation with tests, hardened model helper scripts, the
+  server's switch to the checked cache loader, and the Vulkan descriptor-range/host-mmap
+  regression fix; this docs commit does not change source counts).
 - LOC definition: physical lines in git-tracked `.blood`, `.c`, `.h`, `.cpp`,
   `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
   `.sh` files plus `Makefile` and `CMakeLists.txt`, excluding generated,
@@ -49,30 +51,31 @@ PY
 
 | Metric | W0 | Final |
 |---|---:|---:|
-| Hand-written LOC | 47,560 LOC | 40,447 LOC |
-| Hand-written LOC incl. scanner (230 files, final tree) | 47,560 LOC | 41,040 LOC (13.71% saved — 614 LOC above -15% target) |
-| Source files | 199 | 229 |
+| Hand-written LOC | 47,560 LOC | 41,065 LOC |
+| Hand-written LOC incl. scanner (231 files, final tree) | 47,560 LOC | 41,658 LOC (12.41% saved — 1,232 LOC above -15% target) |
+| Source files | 199 | 230 |
 | README lines | 220 lines | 140 lines |
-| All Markdown lines | 2,225 lines | 2,925 lines |
+| All Markdown lines | 2,225 lines | 2,982 lines |
 | Duplicate function groups / raw repeated-body lines | 70 / 3,124 | 32 / 164 |
 | Repeated 5-line windows / upper duplicate lines | 877 / 37,260 | 202 / 4,085 |
 | Dead private symbols | 2 | 0 |
 | Documentation duplicate lines / paragraphs | 1 / 0 | 2 / 0 |
 | Comment/LOC ratio | 3.4 percent | 4.1 percent |
 
-Saved 7,113 LOC (14.96% of baseline), 21 LOC above the target. Status:
-**MISS** under the product-source scope (623 LOC added by the server API extension
-moved it from 602 LOC below to 21 LOC above the target). Including the mandated
-593-LOC audit scanner, the final tree is 41,040 LOC (13.71% saved), 614 LOC above
-the target — **misses -15% in both scopes**; no tests or features were trimmed to
-hide the gap.
+Saved 6,495 LOC (13.66% of baseline), 639 LOC above the target. Status:
+**MISS** under the product-source scope (623 LOC added by the server API extension and
+618 LOC by the cache/script security hardening, checked server loader, and Vulkan fixes
+moved it from below target to 639 LOC above it). Including the mandated 593-LOC audit
+scanner, the final tree is 41,658 LOC (12.41% saved), 1,232 LOC above the target —
+**misses -15% in both scopes**; no tests or features were trimmed to hide the gap.
 
 Verification evidence retained: 2/2 Dory2 chat/sampling unit tests, 15/15 LFM3/d1
-Blood unit tests from the fast filter, 12/12 filtered server tests (including the
-new OpenAI compatibility tests), 38/38 full server tests when the test fixture model
-is present, 56/60 oracle prompts exact, 32/32 agent parity tokens exact, 6/6
-generated-code assertions, and 12/12 tokenizer cases (see `docs/VERIFICATION.md`
-and `README.md`).
+Blood unit tests from the fast filter, 5/5 Dory2 KV cache unit tests, 12/12 filtered
+server tests (including the new OpenAI compatibility tests), 38/38 full server tests
+when the test fixture model is present (not rerun in the final weightless integration
+pass because the fixture is absent), 56/60 oracle prompts exact, 32/32 agent parity
+tokens exact, 6/6 generated-code assertions, and 12/12 tokenizer cases (see
+`docs/VERIFICATION.md` and `README.md`).
 
 ## Largest final files (W0 -> final)
 
@@ -81,9 +84,9 @@ and `README.md`).
   parity harness.
 - `src/d1.blood`: 2,356 -> 2,347 LOC — inherited d1-2B parser/readouts, kept
   intact to avoid feature or fixture loss.
-- `src/vulkan_bridge.c`: 2,013 -> 2,036 LOC — Vulkan FFI/pipeline/dispatch state
+- `src/vulkan_bridge.c`: 2,013 -> 2,032 LOC — Vulkan FFI/pipeline/dispatch state
   and generated SPIR-V inclusion in one translation unit.
-- `src/dory2.blood`: 1,755 -> 1,782 LOC — single Blood module for Dory2 loader,
+- `src/dory2.blood`: 1,755 -> 1,796 LOC — single Blood module for Dory2 loader,
   conditioning, graph, KV, checkpoint cache and CLI (Blood has no imports).
 - `src/lfm3.blood`: 1,323 -> 1,313 LOC — retained LFM3 graph/template path.
 
@@ -93,8 +96,11 @@ The four files over the 1,500-line review threshold are justified in
 ## Accepted changes and rejected cuts
 
 - Accepted: added the OpenAI `/v1/completions` and `/v1/responses` compatibility
-  routes with honest subset limits and CPU tests (623 net product LOC, which misses
-  the -15% LOC target); removed the tracked upstream demo GIF and non-source upstream API
+  routes with honest subset limits and CPU tests (623 net product LOC), plus Dory2 cache
+  path/permission/symlink/state validation with CPU tests and hardened model helper scripts
+  plus the Vulkan descriptor-range/host-mmap fix (618 net product LOC); both extensions move
+  further above the -15% LOC target; removed
+  the tracked upstream demo GIF and non-source upstream API
   dumps; scrubbed local paths from scripts/results; rewrote README for Dory2;
   added architecture/verification/allowlist/known-limits docs and Dory2 parity
   runner/tests; shared Python helpers (including HTTP/env/report helpers via

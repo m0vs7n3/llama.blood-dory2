@@ -43,7 +43,7 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
 `python3 tests/compare_dory2_parity.py kernel CPU.bin VK.bin` and
 `python3 tests/compare_dory2_parity.py kv CPU.bin VK.bin` with the documented tolerances.
 
-## 2. LOC target: missed after the server API extension
+## 2. LOC target: missed after the server API and security extensions
 
 - **Scope/definition:** git-tracked hand-written source files in `.blood`, `.c`, `.h`,
   `.cpp`, `.hpp`, `.m`, `.mm`, `.metal`, `.cu`, `.cuh`, `.comp`, `.inc`, `.glsl`, `.py`,
@@ -53,13 +53,14 @@ committed manifest. For the separate CPU-vs-Vulkan kernel/KV parity gate, run
   `.blood/`). The exact counting command is in the provenance section of
   [PONYTAIL_REPORT](archive/PONYTAIL_REPORT.md).
 - **Product-source scope (excluding the mandated scanner):** W0 commit `4415d66` was
-  47,560 LOC; the current tree (`831f645`) is **40,447 LOC** (229 files). That saves
-  **7,113 LOC (14.96%)**, which is **21 LOC above** the -15% target of 40,426 LOC. The
-  `/v1/completions` and `/v1/responses` extension added 623 source LOC, moving this scope
-  from a 602 LOC margin below target to 21 LOC above it.
+  47,560 LOC; the current tree (`9d43840`) is **41,065 LOC** (230 files). That saves
+  **6,495 LOC (13.66%)**, which is **639 LOC above** the -15% target of 40,426 LOC. The
+  `/v1/completions` and `/v1/responses` extension added 623 source LOC (moving this scope
+  from below target to above it), and the cache/script security hardening plus checked
+  server loader and Vulkan fixes added another 618 LOC.
 - **Full tree including the mandated scanner:** `tools/bullshit_scan.py` is 593 LOC;
-  the complete source count is **41,040 LOC** (230 files). That saves **6,520 LOC (13.71%)**,
-  which is **614 LOC above** the 40,426 LOC target. Neither scope meets the -15% target now;
+  the complete source count is **41,658 LOC** (231 files). That saves **5,902 LOC (12.41%)**,
+  which is **1,232 LOC above** the 40,426 LOC target. Neither scope meets the -15% target now;
   the code was kept rather than trimming tests or features to hide the gap.
 ## 3. Other honest limits
 

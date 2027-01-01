@@ -81,3 +81,43 @@ CPU/build checks only (no GPU/model runs) on the new OpenAI-compatible routes:
   subset. Streaming event names and request validation are unit-tested; no new GPU E2E
   recording was made for these routes. Existing Dory2 loop/KV/thinking and model
   outputs/weights/parity data are unchanged.
+
+## Integration and security hardening (improve/integration commits ca85085 + 9d43840, 2027-01-01)
+
+CPU/build checks only (no GPU/model runs) after merging `improve/server-api` (33ee674)
+and `improve/security-hardening` (ec4456f) and switching the Dory2 server to the checked
+cache loader:
+
+- `blood check`: PASS (`ok: check`).
+- `bash tools/build_vulkan.sh`: PASS (69 kernels -> `src/kernels/vulkan/vulkan_spirv.h`).
+- `blood test src -k lfm3 -k d1 --release`: 15/15 PASS.
+- `blood test src -k dory2_kv --release`: 5/5 PASS (cache path, permissions, symlink,
+  header, config, position, length and digest rejection tests in `src/dory2_kv_tests.blood`).
+- `blood test server -k "LFM3" --release`: 12/12 PASS (7 existing LFM3 tests plus 5
+  `server/api_compat_tests.blood` tests for `/v1/completions` and `/v1/responses`).
+- `blood test server --release`: not rerun in this integration pass because the ignored
+  local `models/l32-1b-q4_0.gguf` tokenizer fixture is absent; the prior fixture-backed
+  run on `improve/server-api` passed 38/38.
+- `blood build bcpp.main --release` and `blood build llama_blood_server.main --release`: PASS.
+- `python3 -m py_compile` on tracked Python files: PASS.
+- `bash -n` on every tracked shell script (including the hardened
+  `tests/fetch_models_v2.sh`, `tests/make_models_v2.sh`, and `tests/verify_dory2.sh`): PASS.
+  The v2 model helper scripts were not executed here (they download ~8.5 GB or require the
+  external `llama-quantize` binary); their temp-file/symlink guards are covered by review
+  and syntax checks only.
+- `python3 tools/bullshit_scan.py --self-test`: PASS (`self-test OK (22 fixture findings)`).
+- `python3 tools/bullshit_scan.py . --check`: `findings=0 suppressed=49` (exit 0).
+- Server cache change: `server/dory2.blood` now calls
+  `dory2_cache_load_checked(en.cache_dir, key, en.gr.cache_spec(), (plen - 1).to_u32())`
+  instead of the legacy shape-unaware loader; `src/dory2.blood` and `src/dory2_agents.blood`
+  already use the checked loader. Existing Dory2 loop/KV/model results are unchanged.
+- Vulkan regression fix (9d43840): restored descriptor-range clamping to
+  `min(avail, maxStorageBufferRange)` and relaxed the host-mmap import `map_len` check so
+  2.776 GB Dory2 GGUF files load on devices with 2 GiB `maxStorageBufferRange` (Apple M5);
+  alignment, size-overflow, and memory-requirement checks remain. No shader changes.
+  Documented GPU regression check (run when a GPU and >=4 GiB free memory are available,
+  serialized with `flock`):
+  `flock "$GPU_LOCK" ./bcpp dory2 "$DORY2_MODEL" --prompt "Compute 347 * 28 step by step." -n 16 --loops 1 --kv-mode last-loop --kv-quant fp16 --ctx 2048 --json`
+  (with `DORY2_MODEL` pointing at the Q4_K_M GGUF).
+  The real model load was not run in this pass because `free -m` available memory was
+  below the 4 GiB threshold; the Blood build and unit tests above passed.
