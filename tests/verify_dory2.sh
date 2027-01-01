@@ -2,7 +2,7 @@
 # Dory2 verification runner. Run from the repo root:
 #   bash tests/verify_dory2.sh [stage]
 # Stages:
-#   check       blood check
+#   check       blood check + Dory2 KV cache unit tests
 #   inspect     tools/inspect_dory2_gguf.py MODEL
 #   tokenizer   tests/check_dory2_tokenizer.py (needs llama-tokenize + model)
 #   c-parity    tests/run_dory2_c_parity.sh (CPU vs Vulkan kernel/KV parity)
@@ -39,7 +39,9 @@ require_bcpp() { need_file "$BCPP" "bcpp binary (build with: blood build bcpp.ma
 require_server() { need_file "$SERVER_BIN" "llama-blood-server (build with: blood build llama_blood_server.main --release -o llama-blood-server)"; }
 
 case "$stage" in
-  check) blood check ;;
+  check)
+    blood check
+    blood test src -k dory2_kv --release ;;
   inspect)
     require_model
     python3 tools/inspect_dory2_gguf.py "$MODEL" | head -40 ;;

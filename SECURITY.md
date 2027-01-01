@@ -55,7 +55,17 @@ Usually out of scope:
   request bodies are capped at 16 MiB.
 - There is no built-in authentication or TLS. Do not expose the server to an
   untrusted network; use a local reverse proxy if remote access is required.
-- `--kv-cache-dir` creates cache directories mode 0700 and files mode 0600;
-  cached KV values can reveal prompts, so delete the directory to forget them.
+- `--kv-cache-dir` creates cache directories mode 0700 and files mode 0600.
+  Pre-existing cache directories or files with broader permissions are refused
+  (fail-closed, not silently chmodded), as are symlinks and non-regular entries.
+  Eviction only considers canonical lowercase-hex cache paths, and checked
+  loads reject files whose size, payload header, section lengths, configuration,
+  prefix position, key or BLAKE3 digest do not match the requested graph and
+  prefix. Cached KV values can reveal prompts, so delete the directory to forget
+  them.
+- `tests/fetch_models_v2.sh` and `tests/make_models_v2.sh` run with `umask 077`,
+  create temp files with `mktemp` in the destination directory and clean them on
+  exit, refuse symlinked or non-regular inputs/outputs, and verify checksums
+  before atomically renaming finished downloads.
 - CLI inference (`bcpp`) declares no network capability; only the separate
   server binary links the HTTP/TLS packages.

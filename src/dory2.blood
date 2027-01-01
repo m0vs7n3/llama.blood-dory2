@@ -847,6 +847,19 @@ pub fn Dory2Graph.set_eog(mut gr: Dory2Graph, eog: [u32]) {
     gr.eog = v
 }
 
+/// Shape needed to verify a `DORY0001` cache payload against this graph and prefix length.
+pub fn Dory2Graph.cache_spec(gr: Dory2Graph) -> Dory2CacheSpec {
+    let mt = gr.mt
+    Dory2CacheSpec {
+        n_loops: gr.n_loops, last_loop: gr.last_loop, kv_quant: gr.kv_quant,
+        kv_box_prune: gr.kv_box_prune, max_ctx: gr.max_ctx,
+        kv_layers: gr.kv_layers, gdp_layers: gr.gdp_layers,
+        head_dim: gr.config.head_dim, kv_heads: gr.config.kv_heads,
+        ssm_d_inner: mt.ssm_d_inner, ssm_d_state: mt.ssm_d_state,
+        ssm_n_group: mt.ssm_n_group, ssm_n_householder: mt.ssm_n_householder,
+    }
+}
+
 pub fn Dory2Graph.mm_enc(gr: Dory2Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32) needs { GpuSys } fails { GpuError } {
     if n == 1u32 { gr.mm.enc(e, gr.w, t, d2_at(x, 0), d2_at(y, 0), 1u32)? }
     else if n <= 8u32 { gr.mm_r8.enc(e, gr.w, t, d2_at(x, 0), d2_at(y, 0), 8u32)? }
@@ -1630,7 +1643,8 @@ pub fn dory2_cmd(args: [str]) needs { GpuSys, std.sys.Stdio, std.sys.Fs } fails 
         if !cache_dir.is_empty() {
             let key_q = kv_quant | (if kv_box_prune { 256u32 } else { 0u32 })
             let key = dory2_prefix_key(model_id, use_loops, use_last, key_q, pref)
-            let loaded = dory2_cache_load(cache_dir, key)
+            let spec = gr.cache_spec()
+            let loaded = dory2_cache_load_checked(cache_dir, key, spec, pref.len().to_u32())
             if loaded.hit {
                 let imp_err = try { gr.import_state(loaded.payload.view_of())?; "" } catch { GpuError { message } => message }
                 if imp_err.is_empty() {

@@ -93,7 +93,7 @@ Fast checks:
 
 ```sh
 blood check
-blood test src -k lfm3 -k d1 --release
+blood test src -k lfm3 -k d1 -k dory2_kv --release
 blood test server -k "LFM3" --release
 bash tests/check_lfm3_smoke.sh ./bcpp [MODEL]
 bash tests/run_dory2_c_parity.sh     # CPU golden vs Vulkan dumps; needs bash tools/build_vulkan.sh
